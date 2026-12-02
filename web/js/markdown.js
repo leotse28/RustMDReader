@@ -77,9 +77,13 @@
   function renderMath(tex, displayMode) {
     let html = null;
     if (typeof katex !== "undefined" && katex && typeof katex.renderToString === "function") {
-      try {
-        html = katex.renderToString(tex, { displayMode: displayMode, throwOnError: false, strict: false, output: "html" });
-      } catch (e) { html = null; }
+      html = tryKatex(tex, displayMode);
+      if (html == null) {
+        // 容错：PDF/Word 转换产物常见重复 \tag（如 \tag{15}\tag{15}），
+        // KaTeX 视为硬错误（Multiple \tag）；清洗后重试一次。
+        const fixed = sanitizeTeX(tex, displayMode);
+        if (fixed !== tex) html = tryKatex(fixed, displayMode);
+      }
     }
     if (html == null) {
       try { html = miniTeX(tex); }
@@ -88,6 +92,25 @@
     return displayMode
       ? '<div class="math-block">' + html + "</div>"
       : '<span class="math-inline">' + html + "</span>";
+  }
+
+  function tryKatex(tex, displayMode) {
+    try {
+      return katex.renderToString(tex, { displayMode: displayMode, throwOnError: true, strict: false, output: "html" });
+    } catch (e) { return null; }
+  }
+
+  // 清洗 KaTeX 硬错误源：行内公式移除 \tag（KaTeX 不允许）；块级公式只保留
+  // 第一个 \tag（重复标签折叠），支持 \tag* 与一层嵌套花括号参数。
+  function sanitizeTeX(tex, displayMode) {
+    const TAG_RE = /\\tag\*?\s*\{(?:[^{}]|\{[^{}]*\})*\}/g;
+    if (!displayMode) return tex.replace(TAG_RE, "");
+    let seen = false;
+    return tex.replace(TAG_RE, (m) => {
+      if (seen) return "";
+      seen = true;
+      return m;
+    });
   }
 
   // Minimal TeX subset: greek letters, operators, arrows, accents, \frac,
@@ -197,6 +220,29 @@
         case "sqrt": {
           const a = readGroup();
           return '<span class="mx-sqrt">\u221a<span class="mx-inner">' + a + "</span></span>";
+        }
+        case "binom": case "dbinom": case "tbinom": {
+          const a = readGroup(), b = readGroup();
+          return '<span class="mx-binom"><span class="mx-bpar">(</span><span class="mx-bstack"><span class="mx-brow">' + a + '</span><span class="mx-brow">' + b + "</span></span><span class=\"mx-bpar\">)</span></span>";
+        }
+        case "underbrace": case "overbrace": {
+          const a = readGroup();
+          const under = name === "underbrace";
+          // 吃掉紧随的 _{标签} / ^{标签}（无则还原位置，交回主循环按普通上下标处理）
+          let label = "";
+          const save = i;
+          skipSpace();
+          if (i < n && src[i] === (under ? "_" : "^")) {
+            i++;
+            label = readGroup();
+          } else {
+            i = save;
+          }
+          const body = '<span class="mx-brace-body">' + a + "</span>";
+          const mark = '<span class="mx-brace-mark ' + (under ? "mx-bm-under" : "mx-bm-over") + '"></span>';
+          const lab = label ? '<span class="mx-brace-label">' + label + "</span>" : "";
+          return under ? "<span class=\"mx-brace\">" + body + mark + lab + "</span>"
+                       : "<span class=\"mx-brace\">" + lab + mark + body + "</span>";
         }
         case "text": case "mathrm": case "operatorname": {
           const a = readGroup();
@@ -353,6 +399,8 @@
     const refs = {};
     const refRe = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)(?:\s+["']([^"']*)["'])?\s*$/;
     const kept = [];
+    const keptIdx = [];
+    let srcLine = 0;
     for (const line of lines) {
       const m = line.match(refRe);
       // footnote definitions "[^id]: ..." must NOT be treated as link refs
@@ -361,7 +409,9 @@
         refs[m[1].toLowerCase()] = { href: m[2], title: m[3] || "" };
       } else {
         kept.push(line);
+        keptIdx.push(srcLine);
       }
+      srcLine++;
     }
     const src = kept;
 
@@ -376,12 +426,47 @@
       })
     );
 
-    function parseBlocks(lines) {
+    // 顶层块注入源行锚点（data-src-line，0 基），供编辑模式预览跟随定位；
+    // 递归调用（blockquote 内部）不传 srcMap，不注入。
+    // 注意捕获完整标签名（h2/p/div…），只替换 "<" 会产出 <h data-src-line="0"2 这类坏标签。
+    function anchor(html, idx, map) {
+      if (!map) return html;
+      const line = map[idx];
+      if (line == null) return html;
+      return String(html).replace(/^<([a-zA-Z][a-zA-Z0-9]*)/, `<$1 data-src-line="${line}"`);
+    }
+
+    function parseBlocks(lines, srcMap) {
       let out = [];
       let idx = 0;
       while (idx < lines.length) {
         const line = lines[idx];
         if (isBlank(line)) { idx++; continue; }
+        const startIdx = idx; // 本块起始行（srcMap 下标），供锚点注入
+
+        // 修订标记：该块有待审修订时，整块替换为标记源码（<ins>/<del> 内联 HTML）渲染。
+        // 校验锚点处仍是 oldSrc（内容漂移则放弃替换，走正常解析）。
+        // ins/del 是应用生成的可信标记，但段落渲染器会把内联 HTML 一律转义为字面文本（安全策略），
+        // 故先用 \uE000n\uE001 私有区哨兵顶替标签（勿用 \u0000n\u0000——会与 code stash 冲突），
+        // 块级解析+净化完成后再还原。
+        if (srcMap && opts.revMap) {
+          const rev = opts.revMap[srcMap[startIdx]];
+          if (rev) {
+            const oldLineCount = rev.oldSrc.split("\n").length;
+            if (lines.slice(startIdx, startIdx + oldLineCount).join("\n") === rev.oldSrc) {
+              const revStash = [];
+              const stashed = String(rev.marked).replace(/<(\/?)(ins|del)>/g, (m) => {
+                revStash.push(m);
+                return "\uE000" + (revStash.length - 1) + "\uE001";
+              });
+              const blockHtml = parseBlocks(stashed.split("\n"), null);
+              const restored = String(blockHtml).replace(/\uE000(\d+)\uE001/g, (m, i) => revStash[+i] != null ? revStash[+i] : m);
+              out.push(anchor(restored, startIdx, srcMap));
+              idx = startIdx + oldLineCount;
+              continue;
+            }
+          }
+        }
 
         // fenced code
         const fence = line.match(/^(\s*)(`{3,}|~{3,})\s*([\w+-]*)\s*$/);
@@ -399,15 +484,32 @@
             buf.push(l.replace(new RegExp("^\\s{0," + (indent || 0) + "}"), ""));
             idx++;
           }
-          out.push(renderCode(lang, buf.join("\n")));
+          out.push(anchor(renderCode(lang, buf.join("\n")), startIdx, srcMap));
           continue;
+        }
+
+        // :::center 居中容器（内部按 Markdown 递归解析；未闭合则按普通段落字面显示）
+        if (/^\s{0,3}:::center\s*$/.test(line)) {
+          let k = idx + 1;
+          let closeIdx = -1;
+          while (k < lines.length) {
+            if (/^\s{0,3}:::\s*$/.test(lines[k])) { closeIdx = k; break; }
+            k++;
+          }
+          if (closeIdx !== -1) {
+            const inner = parseBlocks(lines.slice(idx + 1, closeIdx));
+            out.push(anchor(`<div class="md-center">` + inner + `</div>`, startIdx, srcMap));
+            idx = closeIdx + 1;
+            continue;
+          }
+          // 未闭合：不消费，落入下方段落按字面渲染
         }
 
         // math block $$ ... $$  (single-line, or multi-line with closing $$)
         if (/^\s{0,3}\$\$/.test(line)) {
           const single = line.match(/^\s{0,3}\$\$(.+)\$\$\s*$/);
           if (single) {
-            out.push(renderMath(single[1], true));
+            out.push(anchor(renderMath(single[1], true), startIdx, srcMap));
             idx++; continue;
           }
           const firstRest = line.replace(/^\s{0,3}\$\$/, "");
@@ -423,7 +525,7 @@
             for (let j = idx + 1; j < closeIdx; j++) buf.push(lines[j]);
             const tail = lines[closeIdx].split("$$")[0];
             if (tail.trim()) buf.push(tail);
-            out.push(renderMath(buf.join("\n"), true));
+            out.push(anchor(renderMath(buf.join("\n"), true), startIdx, srcMap));
             idx = closeIdx + 1;
             continue;
           }
@@ -435,13 +537,13 @@
         if (h) {
           const level = h[1].length;
           const id = slugify(h[2]);
-          out.push(`<h${level} id="${id}">${renderInline(h[2])}</h${level}>`);
+          out.push(anchor(`<h${level} id="${id}">${renderInline(h[2])}</h${level}>`, startIdx, srcMap));
           idx++; continue;
         }
 
         // hr
         if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
-          out.push("<hr>"); idx++; continue;
+          out.push(anchor("<hr>", startIdx, srcMap)); idx++; continue;
         }
 
         // blockquote
@@ -452,10 +554,10 @@
             idx++;
           }
           // also absorb lazy continuation lines
-          while (idx < lines.length && !isBlank(lines[idx]) && !/^\s{0,3}(>|#{1,6}\s|```|~~~)/.test(lines[idx]) && !LIST_RE.test(lines[idx])) {
+          while (idx < lines.length && !isBlank(lines[idx]) && !/^\s{0,3}(>|#{1,6}\s|```|~~~|:::)/.test(lines[idx]) && !LIST_RE.test(lines[idx])) {
             buf.push(lines[idx]); idx++;
           }
-          out.push("<blockquote>" + parseBlocks(buf) + "</blockquote>");
+          out.push(anchor("<blockquote>" + parseBlocks(buf) + "</blockquote>", startIdx, srcMap));
           continue;
         }
 
@@ -475,14 +577,14 @@
             rows.push(splitRow(lines[idx]));
             idx++;
           }
-          out.push(renderTable(header, aligns, rows));
+          out.push(anchor(renderTable(header, aligns, rows), startIdx, srcMap));
           continue;
         }
 
         // list
         if (LIST_RE.test(line)) {
           const res = parseList(lines, idx);
-          out.push(res.html);
+          out.push(anchor(res.html, startIdx, srcMap));
           idx = res.next;
           continue;
         }
@@ -491,7 +593,7 @@
         if (idx + 1 < lines.length && /^\s{0,3}(=+|-+)\s*$/.test(lines[idx + 1]) && !isBlank(line) && !/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
           const level = lines[idx + 1].trim()[0] === "=" ? 1 : 2;
           const id = slugify(line);
-          out.push(`<h${level} id="${id}">${renderInline(line.trim())}</h${level}>`);
+          out.push(anchor(`<h${level} id="${id}">${renderInline(line.trim())}</h${level}>`, startIdx, srcMap));
           idx += 2; continue;
         }
 
@@ -499,14 +601,14 @@
         if (/^\s{0,3}<([a-zA-Z][\w-]*)(\s|>|\/)/.test(line) || /^\s{0,3}<!--/.test(line)) {
           const buf = [];
           while (idx < lines.length && !isBlank(lines[idx])) { buf.push(lines[idx]); idx++; }
-          out.push(sanitizeHtml(buf.join("\n")));
+          out.push(anchor(sanitizeHtml(buf.join("\n")), startIdx, srcMap));
           continue;
         }
 
         // paragraph
         const para = [];
         while (idx < lines.length && !isBlank(lines[idx]) &&
-               !/^\s{0,3}(#{1,6}\s|>|```|~~~)/.test(lines[idx]) &&
+               !/^\s{0,3}(#{1,6}\s|>|```|~~~|:::)/.test(lines[idx]) &&
                !(LIST_RE.test(lines[idx]) && para.length >= 0 && !/^\s+\S/.test(lines[idx])) &&
                !(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(lines[idx]))) {
           // stop paragraph if a table starts right after
@@ -523,17 +625,21 @@
             if (m) defs.push({ id: m[1], text: m[2] });
             else if (defs.length) defs[defs.length - 1].text += " " + pl.trim();
           }
-          out.push(`<div class="footnote-defs">` + defs.map(d =>
+          out.push(anchor(`<div class="footnote-defs">` + defs.map(d =>
             `<div class="footnote-def" id="fn-${esc(d.id)}"><span class="fn-num">${esc(d.id)}.</span> ${renderInline(d.text)}</div>`
-          ).join("") + `</div>`);
+          ).join("") + `</div>`, startIdx, srcMap));
           continue;
         }
-        out.push("<p>" + para.map((l) => renderInline(l)).join("\n") + "</p>");
+        out.push(anchor("<p>" + para.map((l) => renderInline(l)).join("\n") + "</p>", startIdx, srcMap));
       }
       return out.join("\n");
     }
 
-    return parseBlocks(resolved);
+    // noAnchors：嵌套解析（列表项/引用内部的 renderBlocksBody → parse）不注入锚点。
+    // 嵌套内容若复用顶层 parse 会得到从 0 重编的伪 srcMap，data-src-line 指向条目内部
+    // 行而非文档真实行——追踪模式点击内层会错误定位到文档头部，保存即破坏正文。
+    // 禁用后 closest("[data-src-line]") 上溯到最外层真实锚点块，编辑整块（行为与顶层一致）。
+    return parseBlocks(resolved, opts.noAnchors ? null : keptIdx);
   }
 
   const LIST_RE = /^\s{0,3}([-*+]|\d{1,9}[.)])\s+/;
@@ -666,7 +772,7 @@
     if (!lines.length) return "";
 
     // loose item (blank line inside) -> full block parse => multiple <p>
-    if (lines.some(isBlank)) return parse(lines.join("\n"));
+    if (lines.some(isBlank)) return parse(lines.join("\n"), { noAnchors: true });
 
     const firstIsText = !LIST_RE.test(lines[0]);
     const hasBlock =
@@ -695,10 +801,10 @@
               ? "<p>" + head.map(renderInline).join("\n") + "</p>"
               : head.map(renderInline).join("\n"))
           : "";
-        const restHtml = k < lines.length ? parse(lines.slice(k).join("\n")) : "";
+        const restHtml = k < lines.length ? parse(lines.slice(k).join("\n"), { noAnchors: true }) : "";
         return headHtml + restHtml;
       }
-      return parse(lines.join("\n"));
+      return parse(lines.join("\n"), { noAnchors: true });
     }
     if (lines.length === 1) return renderInline(lines[0]);
     // multiple lines of a single paragraph
@@ -876,7 +982,10 @@
       if (typeof global.mermaid !== "undefined" && global.mermaid && typeof global.mermaid.run === "function") {
         try {
           const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
-          global.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: theme });
+          // htmlLabels:false → 节点文字用 SVG <text> 而非 foreignObject，
+          // 导出 DOCX 时 resvg 才能栅格化成 PNG（foreignObject 会被丢弃）
+          global.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: theme,
+            flowchart: { htmlLabels: false }, class: { htmlLabels: false }, state: { htmlLabels: false } });
           global.mermaid.render("mmd-" + (++mermaidSeq), src).then(
             (res) => {
               const svg = res && (res.svg || res);

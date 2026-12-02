@@ -17,9 +17,42 @@
     activeTabId: null,
     nextTabId: 1,
     editMode: false,
+    trackSession: null,   // 追踪编辑会话 { tabId, blockEl, start, end, original }
     find: { visible: false, replaceVisible: false, q: "", matches: [], idx: -1 },
+    undo: [],             // 撤消栈 [{ path, content, label, at }]，最多 UNDO_MAX 步
   };
+  const UNDO_MAX = 10;
   let WELCOME_HTML = "";
+
+  // 命令注册表：id → { label, def, run }。键位可经快捷键设置对话框覆盖
+  // （cfg.shortcuts 仅存覆盖项），菜单/工具栏提示由 refreshShortcutHints() 同步。
+  // 必须先于 __MDR__ 导出声明（导出对象引用 COMMANDS）。
+  const COMMANDS = [
+    { id: "file.open",       label: "打开文件",        def: "Ctrl+O",         run: () => openFile() },
+    { id: "file.openFolder", label: "打开文件夹",      def: "Ctrl+Shift+O",   run: () => openFolder() },
+    { id: "file.new",        label: "新建文件",        def: "Ctrl+N",         run: () => newFile() },
+    { id: "file.save",       label: "保存",            def: "Ctrl+S",         run: () => saveActive() },
+    { id: "file.saveAs",     label: "另存为",          def: "Ctrl+Shift+S",   run: () => saveActiveAs() },
+    { id: "file.closeTab",   label: "关闭标签页",      def: "Ctrl+W",         run: () => { if (state.activeTabId != null) closeTab(state.activeTabId); } },
+    { id: "edit.toggleEdit", label: "编辑 / 预览切换", def: "Ctrl+E",         run: () => toggleEditor() },
+    { id: "edit.undo",       label: "撤消",            def: "Ctrl+Z",         run: () => { if (state.trackSession) { performTrackUndo(); return; } performUndo(); } },
+    { id: "edit.track",      label: "追踪编辑",        def: "Ctrl+Shift+E",   run: () => toggleTracking() },
+    { id: "edit.revise",     label: "修订模式",        def: "Ctrl+Shift+R",   run: () => toggleRevising() },
+    { id: "edit.find",       label: "查找",            def: "Ctrl+F",         run: () => openFind(state.find.replaceVisible) },
+    { id: "edit.replace",    label: "替换",            def: "Ctrl+H",         run: () => openReplace() },
+    { id: "view.sidebar",    label: "切换侧栏",        def: "Ctrl+B",         run: () => toggleSidebar() },
+    { id: "view.toc",        label: "文档大纲",        def: "Ctrl+T",         run: () => { toggleSidebar(true); switchTab("toc"); } },
+    { id: "view.theme",      label: "切换主题",        def: "Ctrl+D",         run: () => toggleTheme() },
+    { id: "view.markup",     label: "显示标记",        def: "Ctrl+Shift+M",   run: () => toggleMarkup() },
+    { id: "view.zoomIn",     label: "放大",            def: "Ctrl+=",         run: () => setZoom(state.zoom + 0.1) },
+    { id: "view.zoomOut",    label: "缩小",            def: "Ctrl+-",         run: () => setZoom(state.zoom - 0.1) },
+    { id: "view.zoomReset",  label: "重置缩放",        def: "Ctrl+0",         run: () => setZoom(1) },
+    { id: "view.nextTab",    label: "下一个标签页",    def: "Ctrl+Tab",       run: () => cycleTab(1) },
+    { id: "view.prevTab",    label: "上一个标签页",    def: "Ctrl+Shift+Tab", run: () => cycleTab(-1) },
+    { id: "view.reload",     label: "重新加载",        def: "F5",             run: () => reloadDoc() },
+    { id: "file.print",      label: "打印 / 导出 PDF", def: "Ctrl+P",         run: () => doPrint() },
+    { id: "file.exportDocx", label: "导出 DOCX",       def: "",               run: () => doExportDocx() },
+  ];
 
   /* ---------------- toast ---------------- */
   let toastTimer = null;
@@ -71,6 +104,7 @@
       label.textContent = Math.round(state.zoom * 100) + "%";
       label.title = "点击恢复 100%";
     }
+    positionRevMargin(); // 字号/宽度变化影响锚点块位置
   }
   function setZoom(z) {
     state.zoom = Math.min(2.5, Math.max(0.6, z));
@@ -79,6 +113,40 @@
 
   /* ---------------- rendering ---------------- */
   // 兼容入口：selftest / 外部钩子调用。语义 = 在标签页中打开。
+  // 文档内容统一规范化为 LF：渲染/编辑/修订 diff 管线均按 \n 切行，
+  // CRLF 文档的行尾 \r 会污染块提取与锚点比对（保存时随之落盘为 LF）。
+  // 同时剥离文件末尾的 ```mdr-rev 嵌入数据块（修订/批注），装入 doc._rev。
+  const MDR_REV_FENCE_RE = /(?:^|\n)```mdr-rev[ \t]*\n([\s\S]*?)\n```[ \t]*\n?$/;
+  function normalizeDoc(doc) {
+    if (doc && typeof doc.content === "string") {
+      let c = doc.content.replace(/\r\n?/g, "\n");
+      doc._rev = null;
+      const m = c.match(MDR_REV_FENCE_RE);
+      if (m) {
+        try {
+          const data = JSON.parse(m[1]);
+          if (data && typeof data === "object" && (Array.isArray(data.revisions) || Array.isArray(data.comments))) {
+            doc._rev = {
+              revisions: Array.isArray(data.revisions) ? data.revisions : [],
+              comments: Array.isArray(data.comments) ? data.comments : []
+            };
+            c = c.slice(0, m.index);
+          }
+        } catch (e) { doc._rev = null; }
+      }
+      doc.content = c;
+    }
+    return doc;
+  }
+
+  // 保存统一出口：tab.rev 有数据时在文末追加 ```mdr-rev 嵌入块，无数据保持干净
+  function serializeDoc(tab) {
+    const hasData = tab.rev && ((tab.rev.revisions && tab.rev.revisions.length) || (tab.rev.comments && tab.rev.comments.length));
+    const base = String(tab.doc.content || "").replace(/\n*$/, "\n");
+    if (!hasData) return base;
+    return base + "```mdr-rev\n" + JSON.stringify({ version: 1, revisions: tab.rev.revisions, comments: tab.rev.comments }) + "\n```\n";
+  }
+
   function renderDoc(doc) { openInTab(doc); }
 
   function renderDocIntoPage(doc, opts) {
@@ -86,12 +154,15 @@
     $("docTitle").textContent = doc.name || "未命名";
     $("docTitle").title = doc.path || "";
 
-    const html = MDRender.parse(doc.content || "");
+    const revTab = state.tabs.find((t) => t.doc === doc);
+    const html = MDRender.parse(doc.content || "", { revMap: buildRevMap(revTab) });
     const content = $("content");
     content.className = "markdown-body";
     content.innerHTML = html;
 
     resolveImages(content, doc.dir);
+    // 图片异步加载会改变布局 → 重算批注栏卡片位置（capture 捕获所有 img load）
+    content.addEventListener("load", () => positionRevMargin(), true);
     buildToc(content);
     updateMeta(doc);
     if (MDRender.enhanceMermaid) MDRender.enhanceMermaid(content);
@@ -107,6 +178,8 @@
     makeCodeCopyable(content);
     bindContentLinks(content);
     bindImageLightbox(content);
+    applyRevHosts();
+    renderRevMargin();
   }
 
   /* ---------------- tabs ---------------- */
@@ -119,7 +192,8 @@
   }
 
   function openInTab(doc) {
-    if (doc && doc.path) {
+      doc = normalizeDoc(doc);
+      if (doc && doc.path) {
       const existing = state.tabs.find((t) => t.doc && t.doc.path === doc.path);
       if (existing) { activateTab(existing.id, doc); return; }
     }
@@ -130,16 +204,22 @@
   }
 
   function activateTab(id, newDoc) {
+    if (state.trackSession) closeTrackSession(true); // 会话随其标签提交（按 tabId 定位）
     const old = currentTab();
     if (old && old.id !== id) old.scroll = $("reader").scrollTop;
     const tab = state.tabs.find((t) => t.id === id);
     if (!tab) return;
-    if (newDoc) tab.doc = newDoc;
-    state.activeTabId = id;
+      if (newDoc) tab.doc = normalizeDoc(newDoc);
+      state.activeTabId = id;
     state.doc = tab.doc;
     if (tab.doc) {
       renderDocIntoPage(tab.doc, { resetScroll: false, scroll: tab.scroll });
       updateProgress();
+      loadTabRev(tab).then(() => {
+        if (state.activeTabId === id && tab.doc) {
+          renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+        }
+      });
     }
     if (state.editMode) syncEditorFromTab();
     renderTabs();
@@ -148,8 +228,10 @@
   }
 
   function closeTab(id) {
+    if (state.trackSession && state.trackSession.tabId === id) closeTrackSession(false);
     const tab = state.tabs.find((t) => t.id === id);
     if (!tab) return;
+    flushTabRev(tab);
     if (isDirty(tab) && !tab.confirmClose) {
       tab.confirmClose = true;
       renderTabs();
@@ -192,6 +274,8 @@
       const el = document.createElement("div");
       el.className = "tab" + (t.id === state.activeTabId ? " active" : "");
       el.title = (t.doc && t.doc.path) || "";
+      el.dataset.tabId = t.id;
+      el.draggable = true; // 拖拽排序（bindTabDnD 委托处理）
       const label = document.createElement("span");
       label.className = "tab-label";
       label.textContent = (isDirty(t) ? "● " : "") + ((t.doc && t.doc.name) || "无标题");
@@ -206,6 +290,57 @@
       el.appendChild(label);
       el.appendChild(x);
       box.appendChild(el);
+    });
+  }
+
+  // 标签页拖拽排序：HTML5 DnD 事件委托到 #tabs 容器（renderTabs 重建元素无需重绑）。
+  // dragover 按鼠标相对目标中点位置决定插入到前/后，指示线用 box-shadow 呈现；
+  // 落下时先 splice 取出再按目标新下标插回，最后持久化会话。
+  function bindTabDnD() {
+    const box = $("tabs");
+    if (!box) return;
+    let dragId = null;
+    let dropTargetId = null;
+    let dropAfter = false;
+    const clearIndicators = () => box.querySelectorAll(".tab").forEach((el) => el.classList.remove("drag-ind-before", "drag-ind-after"));
+    box.addEventListener("dragstart", (e) => {
+      const el = e.target.closest(".tab");
+      if (!el) return;
+      dragId = +el.dataset.tabId;
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+      el.classList.add("dragging");
+    });
+    box.addEventListener("dragover", (e) => {
+      if (dragId == null) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      const el = e.target.closest(".tab");
+      clearIndicators();
+      if (!el || +el.dataset.tabId === dragId) { dropTargetId = null; return; }
+      dropTargetId = +el.dataset.tabId;
+      dropAfter = e.clientX > el.getBoundingClientRect().left + el.offsetWidth / 2;
+      el.classList.add(dropAfter ? "drag-ind-after" : "drag-ind-before");
+    });
+    box.addEventListener("dragleave", (e) => {
+      if (!box.contains(e.target)) clearIndicators();
+    });
+    box.addEventListener("drop", (e) => {
+      e.preventDefault();
+      if (dragId == null || dropTargetId == null || dropTargetId === dragId) return;
+      const from = state.tabs.findIndex((t) => t.id === dragId);
+      if (from < 0) return;
+      const moved = state.tabs.splice(from, 1)[0];
+      const to = state.tabs.findIndex((t) => t.id === dropTargetId);
+      if (to < 0) { state.tabs.splice(from, 0, moved); return; } // 目标已消失：放回原位
+      state.tabs.splice(dropAfter ? to + 1 : to, 0, moved);
+      renderTabs();
+      saveSessionDebounced();
+    });
+    box.addEventListener("dragend", () => {
+      dragId = null;
+      dropTargetId = null;
+      clearIndicators();
+      box.querySelectorAll(".tab.dragging").forEach((el) => el.classList.remove("dragging"));
     });
   }
 
@@ -232,6 +367,7 @@
   function enterEditMode() {
     const tab = currentTab();
     if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
+    if (trackingOn()) exitTracking(true); // 互斥：先提交追踪会话并关闭追踪模式
     state.editMode = true;
     syncEditorFromTab();
     editorWrap().hidden = false;
@@ -248,6 +384,7 @@
     $("btnEdit").classList.add("editing");
     updateEditorGutter();
     $("editor").focus();
+    syncPreviewToCaret();
     renderTabs();
   }
 
@@ -267,15 +404,17 @@
   }
 
   async function saveActive() {
+    if (state.trackSession) closeTrackSession(true); // Ctrl+S：先提交追踪会话再落盘
     const tab = currentTab();
     if (!tab || !tab.doc) { toast("没有可保存的文档"); return; }
     const A = api();
     if (!A) { toast("Python 后端未就绪"); return; }
     if (!tab.doc.path) return saveActiveAs();
     try {
-      const res = await A.save_file(tab.doc.path, tab.doc.content);
+      const res = await A.save_file(tab.doc.path, serializeDoc(tab));
       tab.doc.path = res.path; tab.doc.name = res.name; tab.doc.dir = res.dir;
-      tab.savedContent = res.content;
+      tab.savedContent = tab.doc.content;
+      try { A.remove_sidecar(tab.doc.path); } catch (e) {} // 清理旧侧车（无则 no-op）
       $("docTitle").textContent = res.name;
       renderTabs();
       await loadConfig();
@@ -292,10 +431,10 @@
     const A = api();
     if (!A) { toast("Python 后端未就绪"); return; }
     try {
-      const res = await A.save_file_as(tab.doc.content || "", tab.doc.name || "未命名.md");
+      const res = await A.save_file_as(serializeDoc(tab), tab.doc.name || "未命名.md");
       if (!res) { toast("已取消另存为"); return; }
       tab.doc.path = res.path; tab.doc.name = res.name; tab.doc.dir = res.dir;
-      tab.savedContent = res.content;
+      tab.savedContent = tab.doc.content;
       renderDocIntoPage(tab.doc, { resetScroll: false });
       renderTabs();
       markActiveTree();
@@ -312,23 +451,789 @@
     enterEditMode();
   }
 
+  /* ---------------- tracking edit（追踪编辑） ---------------- */
+  // 阅读模式下点击任一顶层块（data-src-line 锚点），该块以悬浮层在原位附近
+  // 弹出编辑 Markdown 源码；遮罩突出编辑区并拦截滚动；保存 splice 回源文本
+  // 后整篇重渲染（锚点自动重算），取消还原。同一时刻至多一个会话。
+  function trackingOn() { return $("layout").classList.contains("tracking"); }
+
+  // 悬浮层占比（占窗口宽/高的百分比），cfg.trackLayerPct 持久化，钳制 20–90
+  function trackLayerPct() {
+    const n = parseInt(state.cfg.trackLayerPct, 10);
+    return isNaN(n) ? 45 : Math.min(90, Math.max(20, n));
+  }
+  // 尺寸与定位：宽高至少占窗口对应维度的 trackLayerPct%，贴块原位并钳制在视口内
+  function sizeTrackLayer(blockEl) {
+    const rect = blockEl.getBoundingClientRect();
+    const layer = $("trackLayer");
+    const margin = 16;
+    const pct = trackLayerPct();
+    const minW = Math.round(window.innerWidth * pct / 100);
+    const minH = Math.round(window.innerHeight * pct / 100);
+    const width = Math.min(Math.max(rect.width, minW), window.innerWidth - margin * 2);
+    const top = Math.min(Math.max(margin, rect.top), Math.max(margin, window.innerHeight - minH - margin));
+    layer.style.left = Math.min(Math.max(margin, rect.left), window.innerWidth - width - margin) + "px";
+    layer.style.top = top + "px";
+    layer.style.width = width + "px";
+    layer.style.minHeight = minH + "px";
+    layer.style.maxHeight = (window.innerHeight - top - margin) + "px";
+    $("trackSizeLabel").textContent = pct + "%";
+  }
+  function adjustTrackLayerSize(delta) {
+    const next = Math.min(90, Math.max(20, trackLayerPct() + delta));
+    state.cfg.trackLayerPct = next;
+    saveConfig({ trackLayerPct: next });
+    if (state.trackSession && state.trackSession.blockEl && state.trackSession.blockEl.isConnected) {
+      sizeTrackLayer(state.trackSession.blockEl); // 当前会话即时生效
+    } else {
+      $("trackSizeLabel").textContent = next + "%";
+    }
+  }
+
+  // 块内文字大小（px），cfg.trackFontSize 持久化，钳制 11–30；仅作用于编辑层 textarea
+  function trackFontSize() {
+    const n = parseInt(state.cfg.trackFontSize, 10);
+    return isNaN(n) ? 13 : Math.min(30, Math.max(11, n));
+  }
+  function applyTrackFontSize() {
+    const fs = trackFontSize();
+    $("trackText").style.fontSize = fs + "px";
+    $("trackFontLabel").textContent = fs + "px";
+  }
+  function adjustTrackFontSize(delta) {
+    const next = Math.min(30, Math.max(11, trackFontSize() + delta));
+    state.cfg.trackFontSize = next;
+    saveConfig({ trackFontSize: next });
+    applyTrackFontSize();
+  }
+
+  function enterTracking() {
+    if (state.editMode) toggleEditor(); // 与双栏编辑互斥：先退编辑模式
+    $("layout").classList.add("tracking");
+    $("btnTrack").classList.add("active");
+  }
+  function exitTracking(commitFirst) {
+    closeTrackSession(!!commitFirst);
+    $("layout").classList.remove("tracking");
+    $("btnTrack").classList.remove("active");
+  }
+  function toggleTracking() {
+    if (trackingOn()) exitTracking(false);
+    else enterTracking();
+  }
+
+  function openTrackSession(blockEl) {
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("先打开一个文件"); return; }
+    if (state.trackSession) closeTrackSession(true); // 单会话：开新先提交旧
+    const start = parseInt(blockEl.getAttribute("data-src-line"), 10);
+    if (isNaN(start)) return;
+    const contentLines = tab.doc.content.split("\n");
+    const starts = Array.from($("content").querySelectorAll("[data-src-line]"))
+      .map((el) => parseInt(el.getAttribute("data-src-line"), 10))
+      .filter((n) => !isNaN(n))
+      .sort((a, b) => a - b);
+    const next = starts.find((n) => n > start);
+    let end = (next == null ? contentLines.length : next) - 1;
+    while (end > start && contentLines[end].trim() === "") end--; // 尾部空行属分隔符
+    const original = contentLines.slice(start, end + 1).join("\n");
+    // 会话内撤消栈：记录每次改动前的内容（800ms 内连续输入合并），Ctrl+Z 优先撤消会话内编辑
+    state.trackSession = { tabId: tab.id, blockEl, start, end, original, undo: [{ content: original, at: Date.now() }], prevValue: original };
+    blockEl.classList.add("track-target");
+    $("trackLabel").textContent = "编辑块 · L" + (start + 1) + "–L" + (end + 1);
+    $("trackSave").textContent = revisingOn() ? "保存修订" : "保存";
+    $("trackComment").hidden = !revisingOn();
+    const ta = $("trackText");
+    // 已有待审修订的块：预填 newSrc（继续编辑），diff 基准仍为 original
+    const pendingRev = tab.rev ? tab.rev.revisions.find((r) => r.status === "pending" && r.line === start) : null;
+    ta.value = pendingRev ? pendingRev.newSrc : original;
+    applyTrackFontSize();
+    sizeTrackLayer(blockEl);
+    $("trackMask").hidden = false;
+    $("trackLayer").hidden = false;
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  // commit=true 把 textarea 内容写回源文本并重渲染；false 丢弃
+  function closeTrackSession(commit) {
+    const s = state.trackSession;
+    if (!s) return;
+    state.trackSession = null;
+    if (s.blockEl) s.blockEl.classList.remove("track-target");
+    $("trackLayer").hidden = true;
+    $("trackMask").hidden = true;
+    if (!commit) return;
+    const tab = state.tabs.find((t) => t.id === s.tabId);
+    if (!tab || !tab.doc) return;
+    let newLines = $("trackText").value.replace(/\r\n/g, "\n").split("\n");
+    while (newLines.length && newLines[newLines.length - 1].trim() === "") newLines.pop();
+    const newText = newLines.join("\n");
+    const keepScroll = $("reader").scrollTop;
+    if (revisingOn()) {
+      // 修订模式：正文不动，diff 生成/更新待审修订
+      createOrUpdateRevision(tab, s, newText);
+      renderDocIntoPage(tab.doc, { resetScroll: false, scroll: keepScroll });
+      renderRevMargin();
+      return;
+    }
+    const lines = tab.doc.content.split("\n");
+    const out = lines.slice(0, s.start).concat(newText === "" ? [] : newLines, lines.slice(s.end + 1));
+    pushUndo(tab, "追踪编辑");
+    tab.doc.content = out.join("\n");
+    renderDocIntoPage(tab.doc, { resetScroll: false, scroll: keepScroll });
+    renderTabs();
+  }
+
+  function bindTracking() {
+    // 会话内撤消：trackText 任何改动（键入/工具栏/程序化）先快照改动前内容
+    $("trackText").addEventListener("input", () => {
+      const s = state.trackSession;
+      if (!s) return;
+      const ta = $("trackText");
+      const before = s.prevValue;
+      s.prevValue = ta.value;
+      const now = Date.now();
+      const last = s.undo[s.undo.length - 1];
+      if (last && (now - last.at < 800 || last.content === before)) {
+        last.at = now; // 合并：保留更早的「改动前」快照
+        return;
+      }
+      s.undo.push({ content: before, at: now });
+      if (s.undo.length > UNDO_MAX) s.undo.shift();
+    });
+    // capture 阶段拦截：追踪模式下块内链接/图片/复选框点击一律转为编辑
+    $("reader").addEventListener("click", (e) => {
+      if (!trackingOn()) return;
+      if (e.target.closest("#revMargin")) return; // 批注栏内交互（卡片按钮等）放行
+      const block = e.target.closest("[data-src-line]");
+      if (!block) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openTrackSession(block);
+    }, true);
+    $("trackMask").addEventListener("click", () => closeTrackSession(true)); // 外部点击 = 保存
+    $("trackMask").addEventListener("wheel", (e) => e.preventDefault(), { passive: false });
+    $("trackMask").addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+    $("trackSave").addEventListener("click", () => closeTrackSession(true));
+    $("trackCancel").addEventListener("click", () => closeTrackSession(false));
+    $("trackSizeUp").addEventListener("click", () => adjustTrackLayerSize(5));
+    $("trackSizeDown").addEventListener("click", () => adjustTrackLayerSize(-5));
+    $("trackFontUp").addEventListener("click", () => adjustTrackFontSize(1));
+    $("trackFontDown").addEventListener("click", () => adjustTrackFontSize(-1));
+    $("trackComment").addEventListener("click", () => {
+      const s = state.trackSession, tab = currentTab();
+      if (!s || !tab || !tab.doc) return;
+      addComment(tab, s.start, (s.original.split("\n")[0] || "").trim().slice(0, 40));
+      toast("已添加批注");
+    });
+  }
+
+  /* ---------------- revision & comment（修订/批注，v1.1.0） ---------------- */
+  // 数据在 tab.rev = { revisions, comments }，持久化到 <doc>.md.rev.json 侧车。
+  // 修订模式下追踪编辑保存 = diff 生成待审修订（正文不动）；接受才 splice 回正文。
+  function revisingOn() { return $("layout").classList.contains("revising"); }
+
+  function toggleRevising() {
+    if (revisingOn()) {
+      $("layout").classList.remove("revising");
+      $("btnRev").classList.remove("active");
+    } else {
+      $("layout").classList.add("revising");
+      $("btnRev").classList.add("active");
+      if (!trackingOn() && currentTab() && currentTab().doc) enterTracking();
+    }
+  }
+
+  function userName() { return state.cfg.author || "审阅者"; }
+  function nowIso() { return new Date().toISOString().slice(0, 16).replace("T", " "); }
+
+  // 显示标记开关：批注栏显隐（cfg.showMarkup 持久化，默认开）
+  function toggleMarkup() {
+    state.cfg.showMarkup = state.cfg.showMarkup === false;
+    $("btnMarkup").classList.toggle("active", state.cfg.showMarkup !== false);
+    saveConfig({ showMarkup: state.cfg.showMarkup });
+    renderRevMargin();
+  }
+
+  // ---- 侧车加载/保存 ----
+  async function loadTabRev(tab) {
+    tab.rev = { revisions: [], comments: [] };
+    if (!tab.doc || !tab.doc.path) return;
+    const lf = (v) => String(v == null ? "" : v).replace(/\r\n?/g, "\n");
+    // 嵌入数据优先（normalizeDoc 已剥离到 doc._rev）；旧 .rev.json 侧车兜底
+    if (tab.doc._rev) {
+      tab.rev.revisions = tab.doc._rev.revisions.map((r) => ({ ...r, oldSrc: lf(r.oldSrc), newSrc: lf(r.newSrc) }));
+      tab.rev.comments = tab.doc._rev.comments.map((c) => ({ ...c, quote: lf(c.quote) }));
+      return;
+    }
+    if (!api()) return;
+    try {
+      const data = await api().read_sidecar(tab.doc.path);
+      if (data && typeof data === "object") {
+        tab.rev.revisions = (Array.isArray(data.revisions) ? data.revisions : []).map((r) => ({ ...r, oldSrc: lf(r.oldSrc), newSrc: lf(r.newSrc) }));
+        tab.rev.comments = (Array.isArray(data.comments) ? data.comments : []).map((c) => ({ ...c, quote: lf(c.quote) }));
+      }
+    } catch (e) {}
+  }
+  let revSaveTimer = 0;
+  function saveTabRevDebounced(tab) {
+    renderRevMargin();
+    clearTimeout(revSaveTimer);
+    revSaveTimer = setTimeout(() => writeTabRev(tab), 500);
+  }
+  function writeTabRev(tab) {
+    if (!tab || !tab.rev || !tab.doc || !tab.doc.path || !api()) return;
+    try {
+      // v1.2.0：数据嵌入 md 本身——回写「当前内容 + 数据块」，并清理旧侧车
+      api().save_file(tab.doc.path, serializeDoc(tab));
+      api().remove_sidecar(tab.doc.path);
+    } catch (e) {}
+  }
+  function flushTabRev(tab) { clearTimeout(revSaveTimer); writeTabRev(tab); }
+
+  // ---- diff（token 级 LCS；代码块/表格等结构块退化为行级） ----
+  function tokenizeSrc(s) {
+    return s.match(/[\u4e00-\u9fff\u3000-\u303f]|[A-Za-z0-9_]+|\s+|./g) || [];
+  }
+  // 返回未合并的 op 序列 [{t:"eq"|"del"|"ins", s}]
+  function diffTokens(a, b) {
+    let pre = 0;
+    const n = a.length, m = b.length;
+    while (pre < n && pre < m && a[pre] === b[pre]) pre++;
+    let suf = 0;
+    while (suf < n - pre && suf < m - pre && a[n - 1 - suf] === b[m - 1 - suf]) suf++;
+    const ca = a.slice(pre, n - suf), cb = b.slice(pre, m - suf);
+    const N = ca.length, M = cb.length;
+    const ops = [];
+    if (N * M > 4e6) { // 病态大块：整体替换
+      if (N) ops.push({ t: "del", s: ca.join("") });
+      if (M) ops.push({ t: "ins", s: cb.join("") });
+      return ops;
+    }
+    const dp = Array.from({ length: N + 1 }, () => new Uint16Array(M + 1));
+    for (let i = N - 1; i >= 0; i--) {
+      for (let j = M - 1; j >= 0; j--) {
+        dp[i][j] = ca[i] === cb[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    for (let k = 0; k < pre; k++) ops.push({ t: "eq", s: a[k] });
+    while (i < N && j < M) {
+      if (ca[i] === cb[j]) { ops.push({ t: "eq", s: ca[i] }); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ t: "del", s: ca[i] }); i++; }
+      else { ops.push({ t: "ins", s: cb[j] }); j++; }
+    }
+    while (i < N) { ops.push({ t: "del", s: ca[i++] }); }
+    while (j < M) { ops.push({ t: "ins", s: cb[j++] }); }
+    for (let k = n - suf; k < n; k++) ops.push({ t: "eq", s: a[k] });
+    return ops;
+  }
+  function mergeOps(ops, joiner) {
+    const out = [];
+    for (const op of ops) {
+      const last = out[out.length - 1];
+      if (last && last.t === op.t) last.s += joiner + op.s;
+      else out.push({ t: op.t, s: op.s });
+    }
+    return out;
+  }
+  function isStructuralSrc(src) {
+    if (/\n\s*\n/.test(src)) return true; // 多段落
+    return /^\s*(```|~~~|\|)/.test(src);  // 代码围栏 / 表格：内联标记会破坏结构
+  }
+  // 构造标记源码：文本块 token 级；结构块 = 被删行 <del> 伪块 + 新块原样
+  // 修订标记源码：ins/del 内的文本必须预转义——unstash 恢复后不再经过任何转义层
+  function revEsc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function buildMarkedSrc(oldSrc, newSrc) {
+    if (isStructuralSrc(oldSrc) || isStructuralSrc(newSrc)) {
+      // 结构块（空行/栅栏/表格）：删除行整体置顶作删除线伪块，空行分隔后接保留行
+      const ops = mergeOps(diffTokens(oldSrc.split("\n"), newSrc.split("\n")), "\n");
+      const delPart = ops.filter((o) => o.t === "del").map((o) => "<del>" + revEsc(o.s) + "</del>").join("\n");
+      const keepPart = ops.filter((o) => o.t !== "del").map((o) => o.s).join("\n");
+      return delPart ? delPart + "\n\n" + keepPart : keepPart;
+    }
+    let ops = mergeOps(diffTokens(tokenizeSrc(oldSrc), tokenizeSrc(newSrc)), "");
+    // ins/del op 不得跨行（marked 源按行解析）：跨行 op 拆成逐行标记，换行以 eq 承载
+    const flat = [];
+    for (const o of ops) {
+      if (o.t !== "eq" && o.s.includes("\n")) {
+        o.s.split("\n").forEach((p, i) => {
+          if (i) flat.push({ t: "eq", s: "\n" });
+          if (p !== "") flat.push({ t: o.t, s: p });
+        });
+      } else flat.push(o);
+    }
+    ops = flat;
+    return ops.map((o) => o.t === "eq" ? o.s : "<" + o.t + ">" + revEsc(o.s) + "</" + o.t + ">").join("");
+  }
+  function buildRevMap(tab) {
+    const map = {};
+    if (!tab || !tab.rev) return map;
+    for (const r of tab.rev.revisions) {
+      if (r.status === "pending") map[r.line] = { oldSrc: r.oldSrc, marked: buildMarkedSrc(r.oldSrc, r.newSrc) };
+    }
+    return map;
+  }
+
+  // ---- 修订创建/接受/拒绝 ----
+  function nextRevId(tab) {
+    let mx = 0;
+    (tab.rev.revisions || []).forEach((r) => { const n = parseInt(String(r.id).slice(1), 10); if (n > mx) mx = n; });
+    return "r" + (mx + 1);
+  }
+  function nextCmtId(tab) {
+    let mx = 0;
+    (tab.rev.comments || []).forEach((c) => { const n = parseInt(String(c.id).slice(1), 10); if (n > mx) mx = n; });
+    return "c" + (mx + 1);
+  }
+  // 修订模式下追踪编辑保存：创建/更新待审修订（正文不动）。
+  // oldSrc/newSrc 统一规范化为 LF——markdown.js parse 会规范化 \r\n，两侧必须一致才能锚定替换
+  function createOrUpdateRevision(tab, s, newText) {
+    if (!tab.rev) tab.rev = { revisions: [], comments: [] };
+    const oldSrc = String(s.original).replace(/\r\n?/g, "\n");
+    const newSrc = String(newText).replace(/\r\n?/g, "\n");
+    if (newSrc === oldSrc) return; // 无变化不创建
+    let rev = tab.rev.revisions.find((r) => r.status === "pending" && r.line === s.start);
+    if (rev) {
+      rev.newSrc = newSrc; rev.time = nowIso();
+    } else {
+      rev = { id: nextRevId(tab), line: s.start, oldSrc, newSrc, author: userName(), time: nowIso(), status: "pending" };
+      tab.rev.revisions.push(rev);
+    }
+    saveTabRevDebounced(tab);
+  }
+  // 接受修订：splice 回正文 + 平移更大行号的锚点。
+  // 比较前对当前内容做同样的 LF 规范化；接受后正文统一为 LF（与 marked 渲染管线一致）
+  function acceptRevision(tab, rev) {
+    const lines = tab.doc.content.split("\n");
+    const oldArr = rev.oldSrc.split("\n");
+    const cur = lines.slice(rev.line, rev.line + oldArr.length).join("\n").replace(/\r\n?/g, "\n");
+    tab.rev.revisions = tab.rev.revisions.filter((r) => r !== rev);
+    if (cur !== rev.oldSrc) { toast("原文已变化，该修订已丢弃"); return; }
+    pushUndo(tab, "接受修订");
+    const newArr = rev.newSrc === "" ? [] : rev.newSrc.split("\n");
+    const out = lines.slice(0, rev.line).concat(newArr, lines.slice(rev.line + oldArr.length)).join("\n");
+    tab.doc.content = out.replace(/\r\n?/g, "\n");
+    const delta = newArr.length - oldArr.length;
+    if (delta !== 0) {
+      tab.rev.revisions.forEach((r) => { if (r.line > rev.line) r.line += delta; });
+      tab.rev.comments.forEach((c) => { if (c.line > rev.line) c.line += delta; });
+    }
+    renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+    renderTabs();
+    saveTabRevDebounced(tab);
+  }
+  function rejectRevision(tab, rev) {
+    tab.rev.revisions = tab.rev.revisions.filter((r) => r !== rev);
+    renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+    saveTabRevDebounced(tab);
+  }
+  function acceptAllRevisions(tab) {
+    const pending = tab.rev.revisions.filter((r) => r.status === "pending").sort((a, b) => b.line - a.line);
+    pending.forEach((r) => acceptRevision(tab, r));
+    if (pending.length) toast("已接受 " + pending.length + " 条修订");
+  }
+  function rejectAllRevisions(tab) {
+    const n = tab.rev.revisions.filter((r) => r.status === "pending").length;
+    tab.rev.revisions = tab.rev.revisions.filter((r) => r.status !== "pending");
+    renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+    saveTabRevDebounced(tab);
+    if (n) toast("已拒绝 " + n + " 条修订");
+  }
+
+  // ---- 批注 ----
+  function addComment(tab, line, quote) {
+    if (!tab.rev) tab.rev = { revisions: [], comments: [] };
+    tab.rev.comments.push({ id: nextCmtId(tab), line, quote: String(quote).replace(/\r\n?/g, "\n"), resolved: false, author: userName(), time: nowIso(), replies: [] });
+    renderRevMargin();
+    saveTabRevDebounced(tab);
+  }
+  function addCommentReply(tab, cmtId, text) {
+    const c = tab.rev.comments.find((x) => x.id === cmtId);
+    if (!c || !text.trim()) return;
+    c.replies.push({ author: userName(), time: nowIso(), text: text.trim() });
+    renderRevMargin();
+    saveTabRevDebounced(tab);
+  }
+  function setCommentResolved(tab, cmtId, resolved) {
+    const c = tab.rev.comments.find((x) => x.id === cmtId);
+    if (!c) return;
+    c.resolved = resolved;
+    renderRevMargin();
+    saveTabRevDebounced(tab);
+  }
+  function deleteComment(tab, cmtId) {
+    tab.rev.comments = tab.rev.comments.filter((x) => x.id !== cmtId);
+    renderRevMargin();
+    saveTabRevDebounced(tab);
+  }
+
+  // ---- 侧边批注栏（Word 式）：修订/批注卡片 + 正文锚点高亮 ----
+  function marginVisible(tab) {
+    if (state.cfg.showMarkup === false) return false;
+    if (!tab || !tab.rev) return false;
+    return Boolean((tab.rev.revisions && tab.rev.revisions.length) || (tab.rev.comments && tab.rev.comments.length));
+  }
+  // 正文锚点块高亮：修订=红调、批注=黄调（可叠加），取代旧角标
+  function applyRevHosts() {
+    const content = $("content");
+    content.querySelectorAll(".rev-host, .cmt-host, .rev-flash").forEach((el) => el.classList.remove("rev-host", "cmt-host", "rev-flash"));
+    const tab = currentTab();
+    if (!tab || !tab.rev) return;
+    tab.rev.revisions.forEach((r) => {
+      if (r.status !== "pending") return;
+      const block = content.querySelector('[data-src-line="' + r.line + '"]');
+      if (block) block.classList.add("rev-host");
+    });
+    tab.rev.comments.forEach((c) => {
+      if (c.resolved) return; // 已解决批注不再高亮
+      const block = content.querySelector('[data-src-line="' + c.line + '"]');
+      if (block) block.classList.add("cmt-host");
+    });
+  }
+  function rmBtn(cls, text, fn) {
+    const b = document.createElement("button");
+    b.className = cls;
+    b.textContent = text;
+    b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+    return b;
+  }
+  function renderRevMargin() {
+    const margin = $("revMargin");
+    if (!margin) return;
+    const tab = currentTab();
+    applyRevHosts(); // 宿主高亮与卡片同源同步（批注/修订变更不经整篇重渲染时也生效）
+    if (!marginVisible(tab)) { margin.hidden = true; margin.innerHTML = ""; return; }
+    margin.hidden = false;
+    margin.innerHTML = "";
+    const revs = tab.rev.revisions.filter((r) => r.status === "pending");
+    const openC = tab.rev.comments.filter((c) => !c.resolved);
+    const doneC = tab.rev.comments.filter((c) => c.resolved);
+    // 头部：统计 + 全部接受/拒绝
+    const head = document.createElement("div");
+    head.className = "rm-head";
+    const stats = document.createElement("span");
+    stats.className = "rm-stats";
+    stats.textContent = revs.length + " 修订 · " + openC.length + " 批注" + (doneC.length ? " · " + doneC.length + " 已解决" : "");
+    head.appendChild(stats);
+    if (revs.length) {
+      head.appendChild(rmBtn("mini", "全部接受", () => acceptAllRevisions(tab)));
+      head.appendChild(rmBtn("mini", "全部拒绝", () => rejectAllRevisions(tab)));
+    }
+    margin.appendChild(head);
+    // 修订卡片：摘要（悬停看 old→new）+ 行内接受/拒绝
+    revs.forEach((r) => {
+      const card = document.createElement("div");
+      card.className = "rm-card rm-rev";
+      card.setAttribute("data-line", r.line);
+      const lineTag = document.createElement("div");
+      lineTag.className = "rm-line";
+      lineTag.textContent = "± 修订 · L" + (r.line + 1);
+      const sum = document.createElement("div");
+      sum.className = "rm-sum";
+      sum.textContent = (r.newSrc.split("\n")[0] || "(空)").slice(0, 60);
+      sum.title = "原文：\n" + r.oldSrc + "\n\n改为：\n" + r.newSrc;
+      const ops = document.createElement("div");
+      ops.className = "rm-ops";
+      ops.appendChild(rmBtn("sc-btn", "接受", () => acceptRevision(tab, r)));
+      ops.appendChild(rmBtn("sc-btn", "拒绝", () => rejectRevision(tab, r)));
+      card.appendChild(lineTag); card.appendChild(sum); card.appendChild(ops);
+      bindCardLink(card, r.line);
+      margin.appendChild(card);
+    });
+    // 批注卡片：引文 + 回复线程 + 回复输入 + 解决/重开/删除
+    tab.rev.comments.forEach((c) => {
+      const card = document.createElement("div");
+      card.className = "rm-card rm-cmt" + (c.resolved ? " rm-resolved" : "");
+      card.setAttribute("data-line", c.line);
+      card.setAttribute("data-cmt", c.id);
+      const lineTag = document.createElement("div");
+      lineTag.className = "rm-line";
+      lineTag.textContent = "💬 批注 · L" + (c.line + 1) + (c.resolved ? " · 已解决" : "");
+      const who = document.createElement("div");
+      who.className = "rm-who";
+      who.textContent = c.author + " · " + (c.time || "");
+      const quote = document.createElement("div");
+      quote.className = "rm-quote";
+      quote.textContent = c.quote;
+      card.appendChild(lineTag); card.appendChild(who); card.appendChild(quote);
+      const thread = document.createElement("div");
+      thread.className = "rm-thread";
+      (c.replies || []).forEach((rp) => {
+        const m = document.createElement("div");
+        m.className = "rm-msg rm-reply";
+        const w = document.createElement("div");
+        w.className = "rm-who";
+        w.textContent = rp.author + " · " + (rp.time || "");
+        m.appendChild(w);
+        m.appendChild(document.createTextNode(rp.text));
+        thread.appendChild(m);
+      });
+      card.appendChild(thread);
+      const ops = document.createElement("div");
+      ops.className = "rm-ops";
+      ops.appendChild(rmBtn("sc-btn", c.resolved ? "重开" : "解决", () => setCommentResolved(tab, c.id, !c.resolved)));
+      ops.appendChild(rmBtn("sc-btn", "删除", () => deleteComment(tab, c.id)));
+      card.appendChild(ops);
+      if (!c.resolved) {
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "rm-input";
+        input.placeholder = "回复…（Enter 发送）";
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && input.value.trim()) {
+            addCommentReply(tab, c.id, input.value);
+            const inp = $("revMargin").querySelector('.rm-card[data-cmt="' + c.id + '"] .rm-input');
+            if (inp) inp.focus();
+          }
+          e.stopPropagation();
+        });
+        card.appendChild(input);
+      }
+      bindCardLink(card, c.line);
+      margin.appendChild(card);
+    });
+    positionRevMargin();
+  }
+  // 卡片 ↔ 正文锚点联动：悬停高亮块，点击滚动定位
+  function bindCardLink(card, line) {
+    card.addEventListener("mouseenter", () => {
+      const block = $("content").querySelector('[data-src-line="' + line + '"]');
+      if (block) block.classList.add("rev-flash");
+    });
+    card.addEventListener("mouseleave", () => {
+      const block = $("content").querySelector('[data-src-line="' + line + '"]');
+      if (block) block.classList.remove("rev-flash");
+    });
+    card.addEventListener("click", () => jumpToLine(line));
+  }
+  // 批注栏定位：left = 内容列右缘 + 24（窗口不够宽时钳到视口右缘覆盖内容边）；
+  // 卡片 top 对齐锚点块在滚动空间中的位置，碰撞下推
+  function positionRevMargin() {
+    const margin = $("revMargin");
+    if (!margin || margin.hidden) return;
+    const reader = $("reader"), content = $("content");
+    const readerRect = reader.getBoundingClientRect();
+    const contentRect = content.getBoundingClientRect();
+    let left = contentRect.left - readerRect.left + content.offsetWidth + 24;
+    const maxLeft = reader.clientWidth - 296;
+    left = maxLeft > 40 ? Math.min(left, maxLeft) : Math.max(16, reader.clientWidth - 296);
+    margin.style.left = Math.max(16, left) + "px";
+    const base = contentRect.top - readerRect.top + reader.scrollTop;
+    const off = margin.offsetTop; // 容器自身在滚动空间中的偏移（卡片 top 为容器内坐标）
+    const head = margin.querySelector(".rm-head");
+    let prevBottom = head ? head.offsetTop + head.offsetHeight : 0;
+    margin.querySelectorAll(".rm-card").forEach((card) => {
+      const line = card.getAttribute("data-line");
+      const block = line != null ? content.querySelector('[data-src-line="' + line + '"]') : null;
+      const want = block ? base + (block.getBoundingClientRect().top - contentRect.top) - off : prevBottom + 10;
+      const top = Math.max(want, prevBottom + 10);
+      card.style.top = top + "px";
+      prevBottom = top + card.offsetHeight;
+    });
+  }
+  function jumpToLine(line) {
+    const block = $("content").querySelector('[data-src-line="' + line + '"]');
+    if (!block) { toast("原文已变化，锚点失效"); return; }
+    block.scrollIntoView({ block: "center" });
+  }
+
   // ---- 编辑器行号栏 ----
-  // 行号与代码行一一对齐的前提是 textarea 不软换行（wrap="off"），
-  // 否则长逻辑行占多个可视行会导致行号错位。
+  // textarea 软换行后，一个逻辑行可能占多个可视行；行号栏按"每逻辑行一个
+  // 号块"渲染，块高 = 该行在 textarea 内的实际换行高度。测量用 Canvas
+  // 逐字符贪心折行模拟（等宽字体，字符宽度缓存），不依赖 DOM 布局，
+  // 规避隐藏镜像元素在 WebView2 下的排版怪癖。
   let lastGutterLines = -1;
+  let lastGutterWidth = -1;
+  let gutterPrefix = []; // 前缀和：逻辑行 N 顶部在 textarea 内容中的 y 偏移（反向同步用）
+  let wrapCtx = null;
+  const charWCache = new Map();
+  function getWrapCtx(ed) {
+    if (!wrapCtx) wrapCtx = document.createElement("canvas").getContext("2d");
+    const cs = getComputedStyle(ed);
+    wrapCtx.font = cs.fontStyle + " " + cs.fontWeight + " " + cs.fontSize + " " + cs.fontFamily;
+    return wrapCtx;
+  }
+  function charW(ctx, ch) {
+    let w = charWCache.get(ch);
+    if (w === undefined) {
+      w = ctx.measureText(ch).width;
+      if (charWCache.size > 4096) charWCache.clear();
+      charWCache.set(ch, w);
+    }
+    return w;
+  }
+  // 模拟 Chromium pre-wrap 折行：CJK 等非 ASCII 逐字可断；ASCII 词保持完整
+  // （词宽超行才硬断）；行尾空格悬挂不计入下一行；\t 按 tab-size 4 推进。
+  function visualLineCount(ctx, s, contentW, spaceW) {
+    if (!s) return 1;
+    let count = 1, x = 0, i = 0;
+    const n = s.length;
+    const tabStop = 4 * spaceW;
+    while (i < n) {
+      const ch = s[i];
+      if (ch === " ") {
+        let j = i;
+        while (j < n && s[j] === " ") j++;
+        const w = (j - i) * spaceW;
+        if (x + w <= contentW) x += w; // 放得下随行；放不下悬挂行尾
+        i = j;
+        continue;
+      }
+      if (ch === "\t") {
+        x = Math.max(x + spaceW, Math.ceil(x / tabStop) * tabStop);
+        i++;
+        continue;
+      }
+      const isAscii = ch >= "!" && ch <= "~";
+      if (isAscii) {
+        let k = i;
+        while (k < n && s[k] >= "!" && s[k] <= "~") k++;
+        let ww = 0;
+        for (let c = i; c < k; c++) ww += charW(ctx, s[c]);
+        if (x + ww <= contentW) { x += ww; i = k; continue; }
+        if (ww <= contentW) { count++; x = ww; i = k; continue; } // 整词换行
+        for (let c = i; c < k; c++) { // 超长词硬断
+          const w = charW(ctx, s[c]);
+          if (x + w > contentW) { count++; x = 0; }
+          x += w;
+        }
+        i = k;
+        continue;
+      }
+      const w = charW(ctx, ch);
+      if (x + w <= contentW) { x += w; }
+      else { count++; x = w; }
+      i++;
+    }
+    return count;
+  }
+  function measureLineHeights(ed, lines) {
+    const ctx = getWrapCtx(ed);
+    const cs = getComputedStyle(ed);
+    const baseW = Math.max(0, ed.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const lh = parseFloat(cs.lineHeight) || 23;
+    const spaceW = charW(ctx, " ");
+    const totalAt = (w) => {
+      let t = 0;
+      for (let i = 0; i < lines.length; i++) t += visualLineCount(ctx, lines[i], w, spaceW) * lh;
+      return t;
+    };
+    // 宽度校准：模拟折行与浏览器规则存在细微差异时，以 textarea 实际内容高
+    // （scrollHeight - 上下内边距）为准，在 ±40px 内寻找使总高一致的排版宽度，
+    // 消除系统性 ±1 行偏差。仅在基准宽度失配时触发（常见场景零开销）。
+    let bestW = baseW;
+    const actual = Math.max(0, ed.scrollHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+    let bestErr = Math.abs(totalAt(baseW) - actual);
+    if (lines.length && bestErr > lh / 2) {
+      for (let d = -80; d <= 80; d += 2) {
+        const err = Math.abs(totalAt(baseW + d) - actual);
+        if (err < bestErr) { bestErr = err; bestW = baseW + d; }
+        if (err <= 1) break;
+      }
+    }
+    const hs = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      hs[i] = visualLineCount(ctx, lines[i], bestW, spaceW) * lh;
+    }
+    return hs;
+  }
   function updateEditorGutter() {
     const ed = $("editor"), g = $("editorGutter");
     if (!ed || !g) return;
-    const v = ed.value;
-    let n = 1;
-    for (let i = v.indexOf("\n"); i !== -1; i = v.indexOf("\n", i + 1)) n++;
-    if (n !== lastGutterLines) {
+    const lines = ed.value.split("\n");
+    const n = lines.length;
+    const cw = ed.clientWidth;
+    if (n !== lastGutterLines || cw !== lastGutterWidth) {
+      const hs = measureLineHeights(ed, lines);
+      const lh = parseFloat(getComputedStyle(ed).lineHeight) || 23;
       const parts = new Array(n);
-      for (let i = 0; i < n; i++) parts[i] = i + 1;
-      g.textContent = parts.join("\n");
+      gutterPrefix = new Array(n + 1);
+      gutterPrefix[0] = 0;
+      for (let i = 0; i < n; i++) {
+        const h = Math.max(lh, hs[i]);
+        parts[i] = '<div class="gline" style="height:' + h + 'px">' + (i + 1) + "</div>";
+        gutterPrefix[i + 1] = gutterPrefix[i] + h;
+      }
+      g.innerHTML = parts.join("");
       lastGutterLines = n;
+      lastGutterWidth = cw;
+      // 本轮测量可能伴随布局变化（如滚动条出现改变排版宽度），
+      // 下一帧复查宽度，变化则重测一次（收敛即停）
+      requestAnimationFrame(() => {
+        if ($("editor") && $("editor").clientWidth !== lastGutterWidth) updateEditorGutter();
+      });
     }
     g.scrollTop = ed.scrollTop;
+  }
+
+  // ---- 编辑位置 → 预览跟随 ----
+  // 预览顶层块带 data-src-line（源行锚点，markdown.js 注入）；光标所在逻辑行
+  // 落入哪个块，就把该块滚到预览视口上部约 1/4 处。rAF 合并高频 selectionchange。
+  function caretLine() {
+    const ed = $("editor");
+    const v = ed.value.slice(0, ed.selectionStart || 0);
+    let n = 1;
+    for (let i = v.indexOf("\n"); i !== -1; i = v.indexOf("\n", i + 1)) n++;
+    return n; // 1 基
+  }
+  function syncPreviewToCaret() {
+    if (!state.editMode) return;
+    const reader = $("reader"), content = $("content");
+    const anchors = content.querySelectorAll("[data-src-line]");
+    const cl = caretLine();
+    let target = null;
+    for (const a of anchors) {
+      const ln = parseInt(a.getAttribute("data-src-line"), 10);
+      if (isNaN(ln)) continue;
+      if (ln + 1 <= cl) target = a;
+      else break;
+    }
+    if (!target) { reader.scrollTop = 0; return; }
+    const top = target.getBoundingClientRect().top - reader.getBoundingClientRect().top + reader.scrollTop;
+    const dest = Math.max(0, top - reader.clientHeight * 0.25);
+    if (Math.abs(reader.scrollTop - dest) > 2) {
+      // .reader 的 scroll-behavior: smooth 会让赋值变成动画（同步读仍为旧值），
+      // 编辑跟随必须即时定位，临时切 auto；同时上锁，本次滚动引发的
+      // reader scroll 事件不得反向驱动编辑器（防循环）
+      const prev = reader.style.scrollBehavior;
+      reader.style.scrollBehavior = "auto";
+      reader.scrollTop = dest;
+      reader.style.scrollBehavior = prev;
+      previewScrollLockUntil = Date.now() + 150;
+    }
+  }
+
+  // ---- 预览滚动 → 编辑器跟随（反向同步）----
+  // 用户浏览预览时，编辑器滚动到视口上部 1/4 处块所对应的源行。
+  let previewScrollLockUntil = 0;
+  function syncEditorToPreview() {
+    if (!state.editMode) return;
+    if (!gutterPrefix.length) return;
+    const reader = $("reader"), ed = $("editor");
+    const targetY = reader.scrollTop + reader.clientHeight * 0.25;
+    const anchors = $("content").querySelectorAll("[data-src-line]");
+    const readerTop = reader.getBoundingClientRect().top;
+    let line = 0;
+    for (const a of anchors) {
+      const top = a.getBoundingClientRect().top - readerTop + reader.scrollTop;
+      if (top > targetY) break;
+      const ln = parseInt(a.getAttribute("data-src-line"), 10);
+      if (!isNaN(ln)) line = ln;
+    }
+    const dest = Math.max(0, (gutterPrefix[line] || 0) - ed.clientHeight * 0.25);
+    if (Math.abs(ed.scrollTop - dest) > 2) ed.scrollTop = dest;
+  }
+  let previewSyncRaf = 0;
+  function queuePreviewSync() {
+    if (previewSyncRaf) return;
+    previewSyncRaf = requestAnimationFrame(() => {
+      previewSyncRaf = 0;
+      try { syncPreviewToCaret(); } catch (e) {}
+    });
   }
 
   // ---- 分栏：实时预览 + 分隔线拖拽 ----
@@ -344,6 +1249,8 @@
     // 超大文档跳过逐键实时渲染（>200KB），退出编辑模式时统一重渲染
     if ((tab.doc.content || "").length > 200000) return;
     renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+    // 重渲染后锚点已刷新，立即跟随当前编辑位置
+    syncPreviewToCaret();
   }
 
   function bindSplitDivider() {
@@ -385,9 +1292,13 @@
 
   function bindEditor() {
     $("btnEdit").addEventListener("click", toggleEditor);
+    $("btnTrack").addEventListener("click", toggleTracking);
+    $("btnRev").addEventListener("click", toggleRevising);
+    $("btnMarkup").addEventListener("click", toggleMarkup);
     $("editor").addEventListener("input", () => {
       const tab = currentTab();
       if (!tab || !tab.doc) return;
+      pushUndo(tab, "编辑"); // 先快照旧内容（800ms 内连续输入合并为一步）
       tab.doc.content = $("editor").value;
       renderTabs();
     });
@@ -397,7 +1308,454 @@
       const g = $("editorGutter");
       if (g) g.scrollTop = $("editor").scrollTop;
     });
+    // 光标移动（输入/点击/方向键）→ 预览跟随编辑位置
+    document.addEventListener("selectionchange", queuePreviewSync);
+    // 宽度变化（拖分隔线/窗口缩放/滚动条出现）→ 行号高度重测
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => updateEditorGutter()).observe($("editor"));
+    }
     bindSplitDivider();
+  }
+
+  /* ---------------- format toolbar（编辑窗格 / 追踪层共用，v1.6.0） ---------------- */
+  // 对 textarea 选区做 Markdown 包裹/行前缀/插入；完成后派发 input 事件——
+  // 编辑器侧自动接入撤消栈（pushUndo）与实时预览，追踪层仅更新内容（保存时统一写回）。
+  const FMT_ACTIONS = [
+    { id: "bold", label: "<span class='fb'>B</span>", title: "加粗 **文本**" },
+    { id: "italic", label: "<span class='fi'>I</span>", title: "斜体 *文本*" },
+    { id: "strike", label: "<span class='fs'>S</span>", title: "删除线 ~~文本~~" },
+    { id: "code", label: "<span class='fc'>&lt;/&gt;</span>", title: "行内代码 `代码`" },
+    { sep: true },
+    { id: "h2", label: "H2", title: "标题 ## " },
+    { id: "quote", label: "❝", title: "引用 > " },
+    { id: "ul", label: "•—", title: "无序列表 - " },
+    { id: "ol", label: "1.␍", title: "有序列表 1. 2. 3." },
+    { sep: true },
+    { id: "link", label: "链接", title: "链接 [文本](地址)" },
+    { id: "image", label: "图片", title: "插入图片（选择本地文件，同目录用相对路径）" },
+    { id: "center", label: "居中", title: "居中块 :::center … :::" },
+    { sep: true },
+    { id: "table", label: "表格", title: "插入表格模板" },
+    { id: "codeblock", label: "代码块", title: "代码块 ``` 围栏" },
+  ];
+  const FMT_TABLE = "| 列一 | 列二 | 列三 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |";
+
+  // 包裹型（加粗/斜体/删除线/行内代码）：已包裹则剥除（切换），空选区插入占位符
+  function taWrapSel(ta, marker, placeholder) {
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    if (val.slice(s - marker.length, s) === marker && val.slice(e, e + marker.length) === marker) {
+      ta.value = val.slice(0, s - marker.length) + val.slice(s, e) + val.slice(e + marker.length);
+      ta.setSelectionRange(s - marker.length, e - marker.length);
+      return;
+    }
+    const sel = val.slice(s, e) || placeholder;
+    ta.value = val.slice(0, s) + marker + sel + marker + val.slice(e);
+    ta.setSelectionRange(s + marker.length, s + marker.length + sel.length);
+  }
+
+  // 行前缀型（标题/引用/列表）：作用于选区覆盖的每一行；全部已带前缀则剥除（切换）
+  function taLinePrefix(ta, kind) {
+    const P = {
+      h2: { add: (l) => "## " + l, re: /^##\s?/ },
+      quote: { add: (l) => "> " + l, re: /^>\s?/ },
+      ul: { add: (l) => "- " + l, re: /^[-*+]\s+/ },
+      ol: { add: (l, i) => (i + 1) + ". " + l, re: /^\d+\.\s+/ },
+    }[kind];
+    if (!P) return;
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const ls = val.lastIndexOf("\n", s - 1) + 1;
+    let le = val.indexOf("\n", e);
+    if (le === -1) le = val.length;
+    const lines = val.slice(ls, le).split("\n");
+    const marked = lines.filter((l) => l.trim() !== "").every((l) => P.re.test(l));
+    const out = lines.map((l, i) => {
+      if (l.trim() === "") return l;
+      if (marked) return l.replace(P.re, "");
+      return P.re.test(l) ? l : P.add(l, i);
+    });
+    const newText = out.join("\n");
+    ta.value = val.slice(0, ls) + newText + val.slice(le);
+    ta.setSelectionRange(ls, ls + Math.max(0, e - ls + newText.length - (le - ls)));
+  }
+
+  // 居中块 :::center … :::（切换；空选区插入占位）
+  function taCenter(ta) {
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const ls = val.lastIndexOf("\n", s - 1) + 1;
+    let le = val.indexOf("\n", e);
+    if (le === -1) le = val.length;
+    const lines = val.slice(ls, le).split("\n");
+    if (/^\s*:::center\s*$/.test(lines[0] || "") && /^\s*:::\s*$/.test(lines[lines.length - 1] || "")) {
+      const inner = lines.slice(1, -1).join("\n");
+      ta.value = val.slice(0, ls) + inner + val.slice(le);
+      ta.setSelectionRange(ls, ls + inner.length);
+      return;
+    }
+    const inner = val.slice(s, e) || "居中内容";
+    const newText = ":::center\n" + (val.slice(ls, le).trim() ? val.slice(ls, le) : inner) + "\n:::";
+    ta.value = val.slice(0, ls) + newText + val.slice(le);
+    ta.setSelectionRange(ls, ls + newText.length);
+  }
+
+  // 代码块围栏（切换；空选区插入占位）
+  function taCodeBlock(ta) {
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const ls = val.lastIndexOf("\n", s - 1) + 1;
+    let le = val.indexOf("\n", e);
+    if (le === -1) le = val.length;
+    const lines = val.slice(ls, le).split("\n");
+    if (/^\s*```/.test(lines[0] || "") && /^\s*```\s*$/.test(lines[lines.length - 1] || "")) {
+      const inner = lines.slice(1, -1).join("\n");
+      ta.value = val.slice(0, ls) + inner + val.slice(le);
+      ta.setSelectionRange(ls, ls + inner.length);
+      return;
+    }
+    const block = val.slice(ls, le).trim() ? val.slice(ls, le) : (val.slice(s, e) || "代码");
+    const newText = "```\n" + block + "\n```";
+    ta.value = val.slice(0, ls) + newText + val.slice(le);
+    ta.setSelectionRange(ls, ls + newText.length);
+  }
+
+  // 链接：[选区文本](https://) 并选中地址段便于直接粘贴
+  function taLink(ta) {
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const text = val.slice(s, e) || "链接文本";
+    const ins = "[" + text + "](https://)";
+    ta.value = val.slice(0, s) + ins + val.slice(e);
+    const urlStart = s + text.length + 3;
+    ta.setSelectionRange(urlStart, urlStart + 8);
+  }
+
+  // 插入图片：桥接 pick_image 选文件；文档目录内转相对路径（正斜杠，Markdown 兼容）
+  async function taImage(ta) {
+    const A = api();
+    if (!A || !A.pick_image) { toast("浏览器模式无法选择本地图片"); return; }
+    let picked = "";
+    try { picked = (await A.pick_image()) || ""; } catch (e) { return; }
+    if (!picked) return; // 用户取消
+    let rel = picked.replace(/\\/g, "/");
+    const tab = currentTab();
+    const dir = (tab && tab.doc && tab.doc.dir) || "";
+    if (dir) {
+      const normDir = dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+      if (rel.toLowerCase().startsWith(normDir.toLowerCase())) rel = rel.slice(normDir.length);
+    }
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const alt = val.slice(s, e) || "图片";
+    const ins = "![" + alt + "](" + rel + ")";
+    ta.value = val.slice(0, s) + ins + val.slice(e);
+    ta.setSelectionRange(s + ins.length, s + ins.length);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.focus();
+  }
+
+  // 光标处插入文本（表格模板等）
+  function taInsert(ta, text) {
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    ta.value = val.slice(0, s) + text + val.slice(e);
+    ta.setSelectionRange(s + text.length, s + text.length);
+  }
+
+  function applyFmt(taId, action) {
+    const ta = typeof taId === "string" ? $(taId) : taId;
+    if (!ta || ta.hidden) return;
+    switch (action) {
+      case "bold": taWrapSel(ta, "**", "加粗文本"); break;
+      case "italic": taWrapSel(ta, "*", "斜体文本"); break;
+      case "strike": taWrapSel(ta, "~~", "删除文本"); break;
+      case "code": taWrapSel(ta, "`", "代码"); break;
+      case "h2": case "quote": case "ul": case "ol": taLinePrefix(ta, action); break;
+      case "link": taLink(ta); break;
+      case "center": taCenter(ta); break;
+      case "codeblock": taCodeBlock(ta); break;
+      case "table": taInsert(ta, FMT_TABLE); break;
+      case "image": taImage(ta); return; // 异步，内部自行派发 input
+      default: return;
+    }
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.focus();
+  }
+
+  function buildFmtBar(container, taId) {
+    if (!container) return;
+    container.innerHTML = "";
+    for (const item of FMT_ACTIONS) {
+      if (item.sep) {
+        const sp = document.createElement("span");
+        sp.className = "fmt-sep";
+        container.appendChild(sp);
+        continue;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "fmt-btn";
+      b.innerHTML = item.label;
+      b.title = item.title;
+      b.dataset.fmt = item.id;
+      b.addEventListener("click", () => applyFmt(taId, item.id));
+      container.appendChild(b);
+    }
+  }
+
+  /* ---------------- export DOCX（v1.7.0） ---------------- */
+  // 遍历渲染后的 DOM 生成块级模型（内联 runs + 列表 + 表格 + 图片路径），
+  // Rust 侧按模型生成 .docx。mermaid 图优先用浏览器 canvas 栅格化成 PNG
+  // （与屏幕渲染同引擎，样式保真；resvg 不解析 SVG 内部 <style>，会丢填充色）。
+  // mermaid/mini 的 SVG 不带内部 <style>，颜色全靠页面 CSS 按类注入；
+  // 一旦序列化成独立 SVG（canvas img / resvg），页面样式失效 → 默认填充黑。
+  // 因此把每个元素的计算样式内联为 style 属性，使 SVG 自包含。
+  const MMD_STYLE_PROPS = ["fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-linecap", "stroke-linejoin", "opacity", "fill-opacity", "stroke-opacity", "font-family", "font-size", "font-weight", "font-style", "text-anchor", "dominant-baseline", "letter-spacing"];
+  function inlineSvgStyles(srcEl, clone) {
+    const srcNodes = srcEl.querySelectorAll("*");
+    const dstNodes = clone.querySelectorAll("*");
+    for (let i = 0; i < srcNodes.length && i < dstNodes.length; i++) {
+      const cs = window.getComputedStyle(srcNodes[i]);
+      let css = "";
+      for (const p of MMD_STYLE_PROPS) {
+        const v = cs.getPropertyValue(p);
+        if (v) css += p + ":" + v + ";";
+      }
+      if (css) dstNodes[i].setAttribute("style", css);
+    }
+  }
+  // 把 SVG 画到 canvas：htmlLabels:false 时无 foreignObject，canvas 不会被污染。
+  // scale 2x 保证清晰度，宽上限 2400px。失败返回 null（调用方回退 resvg/源码）。
+  function rasterizeMermaidSvg(svgEl) {
+    return new Promise((resolve) => {
+      try {
+        const clone = svgEl.cloneNode(true);
+        clone.removeAttribute("style");
+        inlineSvgStyles(svgEl, clone);
+        const vb = (svgEl.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+        let w = 0, h = 0;
+        if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+          w = Math.round(vb[2]); h = Math.round(vb[3]);
+        } else {
+          w = Math.round(parseFloat(svgEl.getAttribute("width")) || 0);
+          h = Math.round(parseFloat(svgEl.getAttribute("height")) || 0);
+        }
+        if (!(w > 0 && h > 0)) { resolve(null); return; }
+        const scale = Math.min(2, 2400 / w);
+        const cw = Math.max(1, Math.round(w * scale));
+        const ch = Math.max(1, Math.round(h * scale));
+        clone.setAttribute("width", String(w));
+        clone.setAttribute("height", String(h));
+        const xml = new XMLSerializer().serializeToString(clone);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const cv = document.createElement("canvas");
+            cv.width = cw; cv.height = ch;
+            const ctx = cv.getContext("2d");
+            // 底色取容器向上第一个非透明背景（暗色主题导出深底图，浅色导出白底）
+            let bg = "";
+            let n = svgEl.closest(".mermaid-svg");
+            while (n && n !== document.documentElement) {
+              const c = window.getComputedStyle(n).backgroundColor;
+              if (c && c !== "transparent" && !/rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\)/.test(c)) { bg = c; break; }
+              n = n.parentElement;
+            }
+            if (!bg) bg = window.getComputedStyle(document.body).backgroundColor || "#ffffff";
+            ctx.fillStyle = bg;
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(img, 0, 0, cw, ch);
+            resolve({ png: cv.toDataURL("image/png"), w, h });
+          } catch (e) { resolve(null); }
+        };
+        img.onerror = () => resolve(null);
+        img.src = "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(xml)));
+      } catch (e) { resolve(null); }
+    });
+  }
+  function walkInline(node, runs, ctx) {
+    if (node.nodeType === 3) {
+      if (node.nodeValue) runs.push({ text: node.nodeValue, bold: ctx.bold, italic: ctx.italic, strike: ctx.strike, code: ctx.code });
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName.toLowerCase();
+    if (tag === "br") { runs.push({ br: true }); return; }
+    if (tag === "img") {
+      const src = node.src || "";
+      const use = /^data:image\//.test(src) ? src : (node.getAttribute("data-src") || src);
+      runs.push({ img: use, w: node.naturalWidth || 400, h: node.naturalHeight || 300 });
+      return;
+    }
+    if (tag === "a") {
+      const tmp = [];
+      for (const ch of node.childNodes) walkInline(ch, tmp, ctx);
+      const href = node.getAttribute("href") || "";
+      for (const r of tmp) r.href = href;
+      runs.push(...tmp);
+      return;
+    }
+    const inner = { ...ctx };
+    if (tag === "strong" || tag === "b") inner.bold = true;
+    if (tag === "em" || tag === "i") inner.italic = true;
+    if (tag === "del" || tag === "s") inner.strike = true;
+    if (tag === "code") inner.code = true;
+    for (const ch of node.childNodes) walkInline(ch, runs, inner);
+  }
+
+  function walkList(listEl, out, ctx, ordered, level) {
+    for (const li of listEl.children) {
+      if (li.tagName.toLowerCase() !== "li") continue;
+      const runs = [];
+      const cb = li.querySelector('input[type="checkbox"]');
+      if (cb) runs.push({ text: cb.checked ? "☑ " : "☐ ", bold: ctx.bold });
+      for (const ch of li.childNodes) {
+        if (ch.nodeType === 1) {
+          const ct = ch.tagName.toLowerCase();
+          if (ct === "ul" || ct === "ol") { walkList(ch, out, ctx, ct === "ol", level + 1); continue; }
+          if (ct === "input") continue; // 任务复选框已转为前缀符号
+          if (ct === "p") { for (const c2 of ch.childNodes) walkInline(c2, runs, ctx); continue; }
+        }
+        walkInline(ch, runs, ctx);
+      }
+      out.push({ t: "li", ordered, level, runs });
+    }
+  }
+
+  function walkBlocks(container, out, ctx, mmdPngMap) {
+    for (const el of container.children) {
+      const tag = el.tagName.toLowerCase();
+      if (/^h[1-6]$/.test(tag)) {
+        const runs = [];
+        walkInline(el, runs, {});
+        const al = (el.getAttribute("align") || "").toLowerCase();
+        out.push({ t: "h", level: +tag[1], runs, align: al === "center" || ctx.center ? "center" : undefined });
+      } else if (tag === "p") {
+        const runs = [];
+        walkInline(el, runs, {});
+        out.push({ t: "p", runs, align: ctx.center ? "center" : undefined });
+      } else if (tag === "ul" || tag === "ol") {
+        walkList(el, out, ctx, tag === "ol", 0);
+      } else if (tag === "blockquote") {
+        for (const q of el.children) {
+          const qt = q.tagName.toLowerCase();
+          if (qt === "p") {
+            const runs = [];
+            walkInline(q, runs, { italic: true });
+            out.push({ t: "quote", runs });
+          } else if (qt === "ul" || qt === "ol") {
+            walkList(q, out, ctx, qt === "ol", 0);
+          }
+        }
+      } else if (el.classList.contains("mermaid-block")) {
+        const srcEl = el.querySelector(".mermaid-src code") || el.querySelector(".mermaid-src") || el.querySelector("code");
+        const text = srcEl ? srcEl.textContent.replace(/\n$/, "") : "";
+        const svgEl = el.querySelector(".mermaid-svg svg");
+        // 优先：doExportDocx 预栅格化的 canvas PNG（样式保真）
+        const pre = svgEl && mmdPngMap ? mmdPngMap.get(svgEl) : null;
+        if (pre && pre.png) {
+          out.push({ t: "mermaid", text, img: pre.png, w: pre.w, h: pre.h });
+        } else if (svgEl) {
+          // 回退：序列化 SVG 交给 Rust resvg（同样内联计算样式，避免丢色）
+          const clone = svgEl.cloneNode(true);
+          clone.removeAttribute("style");
+          inlineSvgStyles(svgEl, clone);
+          const vb = (svgEl.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+          let w = 0, h = 0;
+          if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+            w = Math.round(vb[2]); h = Math.round(vb[3]);
+            clone.setAttribute("width", String(w));
+            clone.setAttribute("height", String(h));
+          }
+          out.push({ t: "mermaid", text, svg: clone.outerHTML, w, h });
+        } else if (text) {
+          out.push({ t: "code", text });
+        }
+      } else if (tag === "pre" || el.classList.contains("code-block")) {
+        const codeEl = el.querySelector("code");
+        out.push({ t: "code", text: (codeEl || el).textContent.replace(/\n$/, "") });
+      } else if (tag === "table") {
+        const rows = [];
+        for (const tr of el.querySelectorAll("tr")) {
+          const cells = [];
+          for (const cell of tr.children) {
+            const runs = [];
+            walkInline(cell, runs, { bold: cell.tagName.toLowerCase() === "th" });
+            cells.push({ runs, header: cell.tagName.toLowerCase() === "th" });
+          }
+          rows.push(cells);
+        }
+        out.push({ t: "table", rows });
+      } else if (tag === "hr") {
+        out.push({ t: "hr" });
+      } else if (el.classList.contains("md-center")) {
+        walkBlocks(el, out, { ...ctx, center: true }, mmdPngMap);
+      } else if (tag === "center") {
+        // 原生 HTML <center>（表题/图题）：纯文本→居中段落；包裹块级→递归继承居中
+        if (!el.children.length) {
+          const runs = [];
+          for (const ch of el.childNodes) walkInline(ch, runs, ctx);
+          if (runs.length) out.push({ t: "p", runs, align: "center" });
+        } else {
+          walkBlocks(el, out, { ...ctx, center: true }, mmdPngMap);
+        }
+      } else if (tag === "div") {
+        walkBlocks(el, out, ctx, mmdPngMap); // 未知容器（脚注定义等）递归兜底
+      }
+    }
+  }
+
+  function buildDocxModel(mmdPngMap) {
+    const body = $("content").querySelector(".markdown-body") || $("content");
+    const blocks = [];
+    walkBlocks(body, blocks, {}, mmdPngMap);
+    return { blocks };
+  }
+
+  async function doExportDocx() {
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
+    if (state.trackSession) closeTrackSession(true); // 导出前先提交追踪会话
+    const A = api();
+    if (!A || !A.export_docx) { toast("浏览器模式不支持导出 DOCX"); return; }
+    const base = (tab.doc.name || "document").replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_");
+    toast("正在生成 DOCX…");
+    try {
+      // 等待 mermaid 异步渲染完成（最多 3s）：已标记 data-done 但既无 SVG、
+      // 也未显示回退源码的块仍在渲染中。后台标签的定时器会被节流，
+      // 不等待的话导出拿到的是没有 SVG 的模型，图全部回退成源码。
+      const mmdDeadline = Date.now() + 3000;
+      for (;;) {
+        const pending = [...$("content").querySelectorAll(".mermaid-block[data-done]")].filter((b) => {
+          if (b.querySelector(".mermaid-svg")) return false;
+          const src = b.querySelector(".mermaid-src");
+          return src && src.hidden;
+        });
+        const fresh = $("content").querySelectorAll(".mermaid-block:not([data-done])").length;
+        if (!pending.length && !fresh) break;
+        if (Date.now() >= mmdDeadline) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      // 懒加载图片先强制解码，保证导出时能读到真实尺寸。decode() 对视口外的
+      // loading=lazy 图片可能永不决（等待 intersection），必须加超时竞速，
+      // 否则导出会静默挂死（无对话框、无报错）。
+      const imgs = [...$("content").querySelectorAll("img")];
+      if (imgs.some((im) => !im.complete || !im.naturalWidth)) {
+        imgs.forEach((im) => { im.loading = "eager"; });
+        await Promise.race([
+          Promise.all(imgs.map((im) => im.decode().catch(() => {}))),
+          new Promise((r) => setTimeout(r, 1500)),
+        ]);
+      }
+      // mermaid 图预栅格化：用浏览器 canvas 把每张渲染好的 SVG 画成 PNG
+      // （与屏幕同引擎，样式保真）。失败的图留在模型里走 Rust resvg 回退。
+      const mmdPngMap = new Map();
+      const mmdSvgs = [...$("content").querySelectorAll(".mermaid-block .mermaid-svg svg")];
+      for (const sv of mmdSvgs) {
+        const r = await rasterizeMermaidSvg(sv);
+        if (r) mmdPngMap.set(sv, r);
+      }
+      const res = await A.export_docx(base + ".docx", JSON.stringify(buildDocxModel(mmdPngMap)));
+      if (res && res.ok) toast("已导出 DOCX");
+      else if (res && res.error === "canceled") { /* 用户取消，不打扰 */ }
+      else toast("导出失败：" + ((res && res.error) || "未知错误"));
+    } catch (e) {
+      toast("导出失败：" + (e && e.message ? e.message : e));
+    }
   }
 
   /* ---------------- print / export PDF ---------------- */
@@ -405,6 +1763,7 @@
   // 开启且无法编程关闭；改为经 Python 侧 WebView2 原生 PrintToPdfAsync：
   // A4、无页眉页脚、保留背景，成功后自动打开 PDF。
   async function doPrint() {
+    if (state.trackSession) closeTrackSession(true); // 打印前先提交追踪会话
     const A = api();
     if (A && A.print_to_pdf) {
       const tab = currentTab();
@@ -473,7 +1832,16 @@
     clearFindMarks();
   }
 
+  // 收回由查找展开的 mermaid 源码（仅"渲染成功而隐藏"的块；fallback 可见的源码不受影响）
+  function collapseFindReveals() {
+    document.querySelectorAll("#content .mermaid-src[data-find-reveal]").forEach((el) => {
+      delete el.dataset.findReveal;
+      el.hidden = true;
+    });
+  }
+
   function clearFindMarks() {
+    collapseFindReveals();
     document.querySelectorAll("#content mark.find-hl").forEach((m) => {
       const p = m.parentNode;
       if (!p) return;
@@ -494,9 +1862,16 @@
 
   function highlightCurrentFind() {
     const f = state.find;
+    collapseFindReveals(); // 先收回上一轮展开的 mermaid 源码，再按当前命中决定是否展开
     f.matches.forEach((m) => { if (m.mark) m.mark.classList.remove("find-hl-current"); });
     if (f.idx >= 0 && f.matches[f.idx] && f.matches[f.idx].mark) {
       const m = f.matches[f.idx].mark;
+      // 命中在隐藏的 mermaid 源码里 → 临时展开（有 SVG 的块才会隐藏），再滚动定位
+      const src = m.closest(".mermaid-src");
+      if (src && src.hidden && src.parentElement.querySelector(".mermaid-svg")) {
+        src.dataset.findReveal = "1";
+        src.hidden = false;
+      }
       m.classList.add("find-hl-current");
       m.scrollIntoView({ block: "center", behavior: "smooth" });
     }
@@ -514,7 +1889,10 @@
         if (!v || !v.trim()) return NodeFilter.FILTER_REJECT;
         const p = n.parentElement;
         if (!p) return NodeFilter.FILTER_REJECT;
-        if (p.closest(".mermaid-svg") || p.closest("mark.find-hl")) return NodeFilter.FILTER_REJECT;
+        // mermaid 源码参与检索（用户要求）；跳转命中时由 highlightCurrentFind
+        // 临时展开源码保证可见。其余隐藏文本（复制按钮/script 等）与 SVG 内部
+        // 文字（源码的视觉重复）不计入
+        if (p.closest("[hidden]:not(.mermaid-src), .mermaid-svg, .code-copy, script, style, template, noscript")) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -559,14 +1937,21 @@
   }
 
   function findStep(dir) {
+    // 输入防抖（200ms）未触发时先按当前输入重查，避免 Enter/按钮用到上一轮结果
+    const q = $("findInput").value.trim();
+    if (q !== state.find.q) doFind(q);
     const f = state.find;
-    if (!f.matches.length) return;
+    if (!f.matches.length) { updateFindCount(); return; }
+    // 正文重渲染（主题切换/异步图渲染等）会使旧 mark 脱离文档——重建后再跳
+    if (f.matches.some((m) => m.mark && !m.mark.isConnected)) doFind(f.q);
     f.idx = (f.idx + dir + f.matches.length) % f.matches.length;
     highlightCurrentFind();
   }
 
   function replaceNthInSource(src, q, r, nth) {
-    const lower = src.toLowerCase(), ql = q.toLowerCase();
+    // mermaid 源码已参与 DOM 检索（doFind 不再排除 .mermaid-src），
+    // 源串直接计数即可与当前高亮对齐
+    const lower = String(src).toLowerCase(), ql = q.toLowerCase();
     let idx = -1, count = 0;
     while ((idx = lower.indexOf(ql, idx + 1)) !== -1) {
       if (count === nth) return src.slice(0, idx) + r + src.slice(idx + q.length);
@@ -591,6 +1976,7 @@
     const r = $("replaceInput").value;
     const next = replaceNthInSource(tab.doc.content, q, r, f.idx);
     if (next == null) { toast("替换失败"); return; }
+    pushUndo(tab, "替换");
     tab.doc.content = next;
     renderTabs();
     renderDocIntoPage(tab.doc, { resetScroll: false });
@@ -604,10 +1990,65 @@
     const r = $("replaceInput").value;
     const { out, n } = replaceAllInSource(tab.doc.content, q, r);
     if (!n) { toast("无匹配"); return; }
+    pushUndo(tab, "全部替换");
     tab.doc.content = out;
     renderTabs();
     renderDocIntoPage(tab.doc, { resetScroll: false });
     toast(`已替换 ${n} 处`);
+  }
+
+  /* ---------------- 撤消（Ctrl+Z，最多 UNDO_MAX 步） ---------------- */
+  // 内容级撤消：任何改动 tab.doc.content 的操作前先 pushUndo 快照（按 tabId 定位，
+  // 未命名临时文档同样可撤消）。800ms 内同标签的连续变更合并为一步
+  // （编辑器逐键输入不刷爆栈，停顿即分步）。
+  function pushUndo(tab, label) {
+    if (!tab || !tab.doc) return;
+    const now = Date.now();
+    const last = state.undo[state.undo.length - 1];
+    if (last && last.tabId === tab.id && now - last.at < 800) {
+      last.at = now; // 合并进当前步：保留更早的「改动前」快照
+      return;
+    }
+    state.undo.push({ tabId: tab.id, content: tab.doc.content, label: label || "编辑", at: now });
+    if (state.undo.length > UNDO_MAX) state.undo.shift();
+  }
+
+  // 追踪会话内撤消：只回退 trackText 的编辑，不动正文；栈空提示已到初始内容
+  function performTrackUndo() {
+    const s = state.trackSession;
+    if (!s) return;
+    const ta = $("trackText");
+    while (s.undo.length) {
+      const entry = s.undo.pop();
+      if (entry.content === ta.value) continue; // 跳过与当前相同的快照
+      ta.value = entry.content;
+      s.prevValue = entry.content;
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      ta.focus();
+      toast("已撤消：追踪编辑");
+      return;
+    }
+    ta.focus();
+    toast("已撤消到块初始内容");
+  }
+
+  function performUndo() {
+    while (state.undo.length) {
+      const entry = state.undo.pop();
+      const tab = state.tabs.find((t) => t.id === entry.tabId);
+      if (!tab || !tab.doc) continue; // 标签已关闭：跳过该步
+      tab.doc.content = entry.content;
+      if (tab.id !== state.activeTabId) {
+        activateTab(tab.id); // 内部会按新内容渲染并同步编辑器
+      } else {
+        if (state.editMode) $("editor").value = entry.content;
+        renderTabs();
+        renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+      }
+      toast("已撤消：" + entry.label);
+      return;
+    }
+    toast("无可撤消的操作");
   }
 
   function bindFindBar() {
@@ -746,7 +2187,8 @@
       try {
         const res = await A.open_path(p);
         if (res && res.kind === "doc") {
-          state.tabs.push({ id: state.nextTabId++, doc: { path: res.path, name: res.name, dir: res.dir, content: res.content }, scroll: 0, savedContent: res.content, confirmClose: false });
+          const nd = normalizeDoc({ path: res.path, name: res.name, dir: res.dir, content: res.content });
+          state.tabs.push({ id: state.nextTabId++, doc: nd, scroll: 0, savedContent: nd.content, confirmClose: false });
         }
       } catch (e) {}
     }
@@ -1024,6 +2466,7 @@
   async function reloadDoc() {
     const A = api();
     if (!A || !state.doc) return;
+    if (state.trackSession) closeTrackSession(false); // 重载丢弃内存态，会话一并还原
     try {
       const res = await A.reload_doc(state.doc.path);
       if (res) {
@@ -1050,7 +2493,7 @@
   }
 
   /* ---------------- debug/test export ---------------- */
-  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, doPrint, renderPreviewNow };
+  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, doPrint, renderPreviewNow, syncPreviewToCaret, syncEditorToPreview, toggleEditor, toggleTracking, openTrackSession, closeTrackSession, openShortcutDialog, closeShortcutDialog, COMMANDS, keyOf, comboOf, refreshShortcutHints, toggleRevising, acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions, addComment, addCommentReply, setCommentResolved, deleteComment, renderRevMargin, applyRevHosts, positionRevMargin, serializeDoc, normalizeDoc, buildMarkedSrc, performUndo, performTrackUndo, pushUndo, doFind, findStep, applyFmt, buildFmtBar, FMT_ACTIONS, buildDocxModel, rasterizeMermaidSvg, doExportDocx };
 
   /* ---------------- 应用内菜单栏控制器 ---------------- */
   // 菜单动作统一走 __mdr.menu(action)（与快捷键/原生菜单时代同一管线）。
@@ -1100,6 +2543,9 @@
       case "file.closeTab": if (state.activeTabId != null) closeTab(state.activeTabId); break;
       case "file.quit": confirmQuit(); break;
       case "edit.toggleEdit": toggleEditor(); break;
+      case "edit.track": toggleTracking(); break;
+      case "edit.revise": toggleRevising(); break;
+      case "view.markup": toggleMarkup(); break;
       case "edit.find": openFind(state.find.replaceVisible); break;
       case "edit.replace": openReplace(); break;
       case "view.sidebar": toggleSidebar(); break;
@@ -1109,7 +2555,9 @@
       case "view.zoomOut": setZoom(state.zoom - 0.1); break;
       case "view.zoomReset": setZoom(1); break;
       case "view.reload": reloadDoc(); break;
-      case "view.print": doPrint(); break;
+      case "file.print": doPrint(); break;
+      case "file.exportDocx": doExportDocx(); break;
+      case "help.shortcuts": openShortcutDialog(); break;
       case "help.about": api() && api().get_version && api().get_version().then((v) =>
         toast(v.name + " v" + v.version + " · 离线 Markdown 阅读器")).catch(() => {}); break;
     }
@@ -1179,33 +2627,166 @@
   }
 
   /* ---------------- keyboard ---------------- */
+  // 键盘事件 → 规范组合键字符串（"Ctrl+Shift+E" / "F5"），纯修饰键返回 ""
+  function comboOf(e) {
+    const k = e.key;
+    if (!k || k === "Control" || k === "Shift" || k === "Alt" || k === "Meta") return "";
+    let key;
+    if (/^[a-z0-9]$/i.test(k)) key = k.toUpperCase();
+    else if (/^F\d{1,2}$/.test(k)) key = k.toUpperCase();
+    else if (k === " ") key = "Space";
+    else if (k === "Escape") key = "Esc";
+    else if (k === "+") key = "="; // Ctrl+Shift+= 与 Ctrl+= 视为同一缩放命令
+    else key = k;
+    const parts = [];
+    if (e.ctrlKey || e.metaKey) parts.push("Ctrl");
+    if (e.shiftKey) parts.push("Shift");
+    if (e.altKey) parts.push("Alt");
+    parts.push(key);
+    return parts.join("+");
+  }
+  function keyOf(id) {
+    const cmd = COMMANDS.find((c) => c.id === id);
+    const overrides = state.cfg.shortcuts || {};
+    return (cmd && overrides[id]) || (cmd && cmd.def) || "";
+  }
   function setupKeyboard() {
     window.addEventListener("keydown", (e) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
-      if (ctrl && k === "o") { e.preventDefault(); if (e.shiftKey) openFolder(); else openFile(); }
-      else if (ctrl && k === "b") { e.preventDefault(); toggleSidebar(); }
-      else if (ctrl && k === "t") { e.preventDefault(); toggleSidebar(true); switchTab("toc"); }
-      else if (ctrl && k === "d") { e.preventDefault(); toggleTheme(); }
-      else if (ctrl && k === "p") { e.preventDefault(); doPrint(); }
-      else if (ctrl && k === "w") { e.preventDefault(); if (state.activeTabId != null) closeTab(state.activeTabId); }
-      else if (ctrl && e.key === "Tab") { e.preventDefault(); cycleTab(e.shiftKey ? -1 : 1); }
-      else if (ctrl && k === "s") { e.preventDefault(); if (e.shiftKey) saveActiveAs(); else saveActive(); }
-      else if (ctrl && k === "e") { e.preventDefault(); toggleEditor(); }
-      else if (ctrl && k === "n") { e.preventDefault(); newFile(); }
-      else if (ctrl && k === "f") { e.preventDefault(); openFind(state.find.replaceVisible); }
-      else if (ctrl && k === "h") { e.preventDefault(); openReplace(); }
-      else if (ctrl && (e.key === "=" || e.key === "+")) { e.preventDefault(); setZoom(state.zoom + 0.1); }
-      else if (ctrl && e.key === "-") { e.preventDefault(); setZoom(state.zoom - 0.1); }
-      else if (ctrl && e.key === "0") { e.preventDefault(); setZoom(1); }
-      else if (e.key === "F5") { e.preventDefault(); reloadDoc(); }
-      else if (e.key === "Escape") {
-        if (state.find.visible) { closeFind(); }
-        else {
-          const lb = document.querySelector(".lightbox.show");
-          if (lb) lb.classList.remove("show");
+      const combo = comboOf(e);
+      if (combo) {
+        // 文本框内无修饰键的按键不触发命令（允许单键绑定的同时不干扰输入）
+        const t = e.target;
+        const typing = t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT");
+        if (!(typing && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+          const cmd = COMMANDS.find((c) => keyOf(c.id) === combo);
+          if (cmd) { e.preventDefault(); cmd.run(); return; }
         }
       }
+      if (e.key === "Escape") {
+        if (state.trackSession) { closeTrackSession(true); return; } // Esc = 保存并关闭
+        if (!$("shortcutModal").hidden) { closeShortcutDialog(); return; }
+        if (state.find.visible) { closeFind(); return; }
+        const lb = document.querySelector(".lightbox.show");
+        if (lb) lb.classList.remove("show");
+      }
+    });
+  }
+
+  /* ---------------- shortcut settings dialog ---------------- */
+  let scCaptureId = null;
+  function bindShortcutDialog() {
+    $("scClose").addEventListener("click", closeShortcutDialog);
+    $("scResetAll").addEventListener("click", () => {
+      state.cfg.shortcuts = {};
+      saveConfig({ shortcuts: {} });
+      renderShortcutRows();
+      refreshShortcutHints();
+      $("scHint").textContent = "已全部恢复默认";
+    });
+    // 点击遮罩空白处关闭
+    $("shortcutModal").addEventListener("click", (e) => {
+      if (e.target === $("shortcutModal")) closeShortcutDialog();
+    });
+  }
+  function openShortcutDialog() {
+    renderShortcutRows();
+    $("scHint").textContent = "点击「修改」后按下新组合键；Esc 取消录入";
+    $("shortcutModal").hidden = false;
+  }
+  function closeShortcutDialog() {
+    scCaptureId = null;
+    $("shortcutModal").hidden = true;
+  }
+  function renderShortcutRows() {
+    const list = $("scList");
+    list.innerHTML = "";
+    const overrides = state.cfg.shortcuts || {};
+    COMMANDS.forEach((cmd) => {
+      const row = document.createElement("div");
+      row.className = "sc-row";
+      row.dataset.id = cmd.id;
+      const label = document.createElement("span");
+      label.className = "sc-label";
+      label.textContent = cmd.label;
+      const kbd = document.createElement("span");
+      kbd.className = "sc-kbd";
+      kbd.textContent = overrides[cmd.id] || cmd.def;
+      const editBtn = document.createElement("button");
+      editBtn.className = "sc-btn";
+      editBtn.textContent = "修改";
+      editBtn.addEventListener("click", () => startCapture(cmd.id));
+      const resetBtn = document.createElement("button");
+      resetBtn.className = "sc-btn";
+      resetBtn.textContent = "恢复默认";
+      resetBtn.addEventListener("click", () => setShortcut(cmd.id, null));
+      row.appendChild(label);
+      row.appendChild(kbd);
+      row.appendChild(editBtn);
+      row.appendChild(resetBtn);
+      list.appendChild(row);
+    });
+  }
+  function startCapture(id) {
+    scCaptureId = id;
+    $("scList").querySelectorAll(".sc-row").forEach((r) => {
+      r.classList.toggle("capturing", r.dataset.id === id);
+      if (r.dataset.id === id) r.querySelector(".sc-kbd").textContent = "按下新组合键…";
+    });
+    $("scHint").textContent = "按下新组合键（Esc 取消）；Backspace 恢复默认";
+  }
+  function setShortcut(id, combo) {
+    if (!COMMANDS.some((c) => c.id === id)) return;
+    if (!state.cfg.shortcuts) state.cfg.shortcuts = {};
+    if (combo == null) delete state.cfg.shortcuts[id];
+    else state.cfg.shortcuts[id] = combo;
+    saveConfig({ shortcuts: state.cfg.shortcuts });
+    scCaptureId = null;
+    renderShortcutRows();
+    refreshShortcutHints();
+    $("scHint").textContent = "点击「修改」后按下新组合键；Esc 取消录入";
+  }
+  // 录入态按键拦截（capture 阶段，先于命令分发）
+  function handleCaptureKeydown(e) {
+    if (scCaptureId == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      scCaptureId = null;
+      renderShortcutRows();
+      $("scHint").textContent = "已取消录入";
+      return;
+    }
+    if (e.key === "Backspace" || e.key === "Delete") { setShortcut(scCaptureId, null); return; }
+    const combo = comboOf(e);
+    if (!combo) return;
+    const clash = COMMANDS.find((c) => c.id !== scCaptureId && keyOf(c.id) === combo);
+    if (clash) {
+      scCaptureId = null;
+      renderShortcutRows();
+      $("scHint").textContent = "与「" + clash.label + "」冲突，请换一个组合键";
+      return;
+    }
+    setShortcut(scCaptureId, combo);
+  }
+  // 菜单栏 <kbd> 与工具栏按钮 title 按当前键位刷新
+  function refreshShortcutHints() {
+    document.querySelectorAll(".menubar-entry[data-action]").forEach((en) => {
+      const combo = keyOf(en.getAttribute("data-action"));
+      const kbd = en.querySelector("kbd");
+      if (kbd) kbd.textContent = combo || "";
+    });
+    const titleMap = {
+      btnOpen: "file.open", btnFolder: "file.openFolder", btnReload: "view.reload",
+      btnEdit: "edit.toggleEdit", btnTrack: "edit.track", btnRev: "edit.revise", btnMarkup: "view.markup", btnSidebar: "view.sidebar",
+      btnToc: "view.toc", btnTheme: "view.theme", btnZoomOut: "view.zoomOut",
+      btnZoomIn: "view.zoomIn", btnPrint: "file.print",
+    };
+    Object.keys(titleMap).forEach((btnId) => {
+      const btn = $(btnId);
+      if (!btn) return;
+      if (!btn.dataset.baseTitle) btn.dataset.baseTitle = btn.title.replace(/\s*\(.+\)\s*$/, "");
+      const combo = keyOf(titleMap[btnId]);
+      btn.title = combo ? btn.dataset.baseTitle + " (" + combo + ")" : btn.dataset.baseTitle;
     });
   }
 
@@ -1216,6 +2797,7 @@
     state.zoom = 1;
     applyZoom();
     if (cfg.sidebar === false) $("layout").classList.add("sidebar-hidden");
+    $("btnMarkup").classList.toggle("active", cfg.showMarkup !== false);
     WELCOME_HTML = $("content").innerHTML;
 
     $("btnOpen").addEventListener("click", () => openFile());
@@ -1245,14 +2827,35 @@
     reader.addEventListener("scroll", () => {
       if (ticking) return;
       ticking = true;
-      requestAnimationFrame(() => { updateProgress(); updateActiveToc(); ticking = false; });
+      requestAnimationFrame(() => {
+        updateProgress();
+        updateActiveToc();
+        // 反向同步：用户浏览预览时编辑器跟随（光标同步引起的滚动已上锁跳过）
+        if (Date.now() >= previewScrollLockUntil) syncEditorToPreview();
+        ticking = false;
+      });
+    });
+    // 窗口尺寸变化 → 批注栏左缘与卡片位置重算
+    let marginTick = false;
+    window.addEventListener("resize", () => {
+      if (marginTick) return;
+      marginTick = true;
+      requestAnimationFrame(() => { positionRevMargin(); marginTick = false; });
     });
 
     setupKeyboard();
+    window.addEventListener("keydown", handleCaptureKeydown, true); // 快捷键录入拦截（capture）
     setupDropZone();
     bindEditor();
+    buildFmtBar($("fmtBar"), "editor");
+    buildFmtBar($("trackFmtBar"), "trackText");
+    bindTracking();
+    bindTabDnD();
+    bindShortcutDialog();
     bindQuitModal();
     bindFindBar();
+    $("sidebarEdge").addEventListener("click", () => toggleSidebar());
+    refreshShortcutHints();
     // Ctrl+滚轮 全局内容缩放
     window.addEventListener("wheel", (e) => {
       if (!e.ctrlKey) return;
@@ -1296,7 +2899,7 @@
   /* 两阶段：early(DOMContentLoaded，监听器未绑) 只测渲染；final(pywebviewready
      后 300ms) 跑完整 UI 流程。main.py 只接受 phase==="final" 的结果。 */
   function runSelfTest(isFinal) {
-    const results = {};
+    const results = { progress: isFinal ? "final-start" : "early-start" };
     try {
       const md = [
         "# Title", "", "**bold** *it* ~~del~~ ==mark== `code`", "",
@@ -1347,6 +2950,20 @@
       MDRender.parse("a\r\nb\r");
       MDRender.parse("");
       results.robustInput = true;
+
+      // KaTeX: vendored library loaded and used for math (mathsf/tag support)
+      results.katexLoaded = typeof katex !== "undefined" && typeof katex.renderToString === "function";
+      try {
+        const kh = katex.renderToString("\\mathsf{G}=(\\omega_c-\\omega_a)\\tag{Eq. 3}", { displayMode: true, throwOnError: true, output: "html" });
+        results.katexRender = kh.indexOf("katex") !== -1 && kh.indexOf("\\mathsf") === -1;
+      } catch (e) {
+        results.katexRender = false;
+      }
+      results.katexUsed = MDRender.parse("$$\n\\mathsf{G}=1\n$$").indexOf("katex") !== -1;
+      // 重复 \tag（PDF/Word 转换产物）必须清洗后正常渲染，不得出现红色错误文本
+      const dedupHtml = MDRender.parse("$$\n\\gamma=\\rho g\\tag{15}\\tag{15}\n$$");
+      results.katexDedupTag = dedupHtml.indexOf("katex-error") === -1 && dedupHtml.indexOf("katex") !== -1;
+
 
       // perf smoke: 200KB doc renders in < 2s
       const big = Array.from({ length: 2000 }, (_, i) => `## 节 ${i}\n\n段落${i} **粗** *斜* \`code\`\n`).join("\n");
@@ -1409,6 +3026,7 @@
       results.uiRecent = $("recentList").querySelectorAll(".recent-item").length === 2;
 
       // keyboard: Ctrl+D toggles theme, Escape closes lightbox
+      state.cfg.shortcuts = {}; // 清空持久化的覆盖键位，保证断言确定性
       const kTheme0 = document.documentElement.getAttribute("data-theme");
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "d", ctrlKey: true, bubbles: true, cancelable: true }));
       const kTheme1 = document.documentElement.getAttribute("data-theme");
@@ -1455,6 +3073,33 @@
       results.uiTabWelcome = $("tabs").querySelectorAll(".tab").length === 0
         && $("tabbar").hidden === true
         && $("content").innerHTML.includes("打开 Markdown 文件");
+
+      // ---- 标签页拖拽排序（合成 DnD 事件） ----
+      M.renderDoc({ path: "C:\\t\\d1.md", name: "d1.md", dir: "C:\\t", content: "# D1" });
+      M.renderDoc({ path: "C:\\t\\d2.md", name: "d2.md", dir: "C:\\t", content: "# D2" });
+      M.renderDoc({ path: "C:\\t\\d3.md", name: "d3.md", dir: "C:\\t", content: "# D3" });
+      const tabNames = () => Array.from($("tabs").querySelectorAll(".tab")).map((el) => el.querySelector(".tab-label").textContent).join(",");
+      const byName = (nm) => Array.from($("tabs").querySelectorAll(".tab")).find((el) => el.querySelector(".tab-label").textContent === nm);
+      // 拖 d3 到 d1 前半 → 插入其前；激活态不随拖拽变化
+      const d3el = byName("d3.md");
+      d3el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true }));
+      const d1el = byName("d1.md");
+      let rr = d1el.getBoundingClientRect();
+      d1el.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: rr.left + 2, clientY: rr.top }));
+      results.uiTabDragIndicator = d1el.classList.contains("drag-ind-before");
+      d1el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: rr.left + 2, clientY: rr.top }));
+      d3el.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true }));
+      results.uiTabDragReorder = tabNames() === "d3.md,d1.md,d2.md" && state.activeTabId === state.tabs[0].id;
+      // 拖 d1 到 d2 后半 → 插入其后
+      const d1el2 = byName("d1.md");
+      d1el2.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true }));
+      const d2el = byName("d2.md");
+      rr = d2el.getBoundingClientRect();
+      d2el.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: rr.right - 2, clientY: rr.top }));
+      d2el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: rr.right - 2, clientY: rr.top }));
+      d1el2.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true }));
+      results.uiTabDragAfter = tabNames() === "d3.md,d2.md,d1.md";
+      while (state.tabs.length) closeTab(state.tabs[0].id);
 
       // ---- editor / save flow ----
       newFile();
@@ -1547,14 +3192,16 @@
       const gutterSrc = Array.from({ length: 120 }, (_, i) => "line " + (i + 1)).join("\n");
       M.renderDoc({ path: "C:\\t\\g.md", name: "g.md", dir: "C:\\t", content: gutterSrc });
       enterEditMode();
+      // 方案 B：预览侧必须预留等宽空间（margin-left 随分栏宽度生效）
+      results.uiSplitReserve = parseFloat(getComputedStyle($("reader")).marginLeft) >= 300;
       const gut = $("editorGutter"), ged = $("editor");
-      results.uiGutterInit = gut.textContent.trim().split("\n").length === 120;
+      results.uiGutterInit = gut.querySelectorAll(".gline").length === 120;
       ged.value = ged.value + "\nextra1\nextra2";
       ged.dispatchEvent(new Event("input", { bubbles: true }));
-      results.uiGutterGrow = gut.textContent.trim().split("\n").length === 122;
+      results.uiGutterGrow = gut.querySelectorAll(".gline").length === 122;
       ged.value = gutterSrc;
       ged.dispatchEvent(new Event("input", { bubbles: true }));
-      results.uiGutterShrink = gut.textContent.trim().split("\n").length === 120;
+      results.uiGutterShrink = gut.querySelectorAll(".gline").length === 120;
       const gedCs = getComputedStyle(ged), gutCs = getComputedStyle(gut);
       results.uiGutterAlign = gutCs.lineHeight === gedCs.lineHeight
         && gutCs.paddingTop === gedCs.paddingTop
@@ -1565,6 +3212,7 @@
       results.uiGutterScrollSync = ged.scrollTop === 300 && gut.scrollTop === 300;
 
       // ---- 编辑分栏：左右布局 + 拖拽 + 实时预览 ----
+      // （置于软换行/跟随测试之前：分栏断言依赖干净的布局状态）
       const ew = $("editorWrap"), ep = $("editorPane"), sd = $("splitDivider");
       const ewCs = getComputedStyle(ew);
       results.uiSplitLayout = ew.hidden === false
@@ -1581,7 +3229,7 @@
       const expectedW = Math.min($("editorWrap").clientWidth - 160, Math.max(300, wBefore + 80));
       results.uiSplitDrag = wAfter === expectedW && Math.round(state.splitWidth) === expectedW;
       // 方案 B：预览侧必须预留等宽空间（margin-left 随分栏宽度生效）
-      results.uiSplitReserve = parseFloat(getComputedStyle($("reader")).marginLeft) >= 300;
+      results.uiSplitReserve = results.uiSplitReserve !== false; // 已在 enterEditMode 后断言
       // 方案 B 几何一致性：预览左缘必须贴住编辑窗格右缘（≤2px），
       // 防止 margin 基准错位（如侧栏宽被重复计入）再次产生分栏死空间
       const paneRight = $("editorPane").getBoundingClientRect().right;
@@ -1597,6 +3245,60 @@
       exitEditMode();
       results.uiSplitExit = ew.hidden === true;
       closeTab(state.activeTabId);
+
+      // ---- 编辑器软换行：长行不横向溢出，行号栏高度与内容对齐 ----
+      const longLine = "长行溢出测试 " + "很长的中文内容不带换行符 ".repeat(40);
+      const wrapSrc = "# 换行测试\n\n" + longLine + "\n\n第二段\n\n" + "短行\n".repeat(30) + "结尾行";
+      M.renderDoc({ path: "C:\\t\\w.md", name: "w.md", dir: "C:\\t", content: wrapSrc });
+      enterEditMode();
+      updateEditorGutter();
+      results.uiEditorSoftWrap = ged.scrollWidth <= ged.clientWidth + 2;
+      const gedPad = parseFloat(gedCs.paddingTop) + parseFloat(gedCs.paddingBottom);
+      const gutPad = parseFloat(gutCs.paddingTop) + parseFloat(gutCs.paddingBottom);
+      results.uiGutterWrapAlign = Math.abs((gut.scrollHeight - gutPad) - (ged.scrollHeight - gedPad)) <= 8
+        && gut.querySelectorAll(".gline").length === wrapSrc.split("\n").length;
+      // 行号块顶部与 textarea 首行顶部对齐（换行后首块高度 = 单行高）
+      const gFirst = gut.querySelector(".gline");
+      results.uiGutterFirstLine = !!gFirst
+        && Math.abs(gFirst.getBoundingClientRect().height - parseFloat(gedCs.lineHeight)) <= 2;
+      exitEditMode();
+      closeTab(state.activeTabId);
+
+      // ---- 预览跟随编辑位置（正向）与预览滚动跟随（反向） ----
+      try {
+        // 填充段落数按视口高度自适应：最大化窗口下内容必须仍可滚动
+        const fillerN = Math.max(12, Math.ceil($("reader").clientHeight / 36) + 6);
+        const filler = Array.from({ length: fillerN }, (_, i) => "填充段落" + (i + 1) + "：用于把第四节推到首屏之外。").join("\n\n");
+        const followSrc = "# 第一节\n\n内容甲\n\n## 第二节\n\n内容乙\n\n" + filler + "\n\n## 第四节\n\n内容丁";
+        M.renderDoc({ path: "C:\\t\\f.md", name: "f.md", dir: "C:\\t", content: followSrc });
+        enterEditMode();
+        const fEd = $("editor");
+        const fReader = $("reader");
+        const marker = followSrc.indexOf("## 第四节");
+        fEd.setSelectionRange(marker, marker);
+        fEd.dispatchEvent(new Event("input", { bubbles: true }));
+        renderPreviewNow();
+        const h4 = Array.from($("content").querySelectorAll("h2")).find((h) => h.textContent === "第四节");
+        const h4Top = h4.getBoundingClientRect().top - fReader.getBoundingClientRect().top + fReader.scrollTop;
+        const fDest = Math.max(0, h4Top - fReader.clientHeight * 0.25);
+        const fMax = fReader.scrollHeight - fReader.clientHeight;
+        const fExpected = Math.min(fDest, fMax); // 末节目标可能超出可滚动范围，按钳制值断言
+        results.uiPreviewFollow = fReader.scrollTop > 0
+          && Math.abs(fReader.scrollTop - fExpected) <= 4
+          && h4.getBoundingClientRect().top - fReader.getBoundingClientRect().top < fReader.clientHeight; // 目标块在视口内可见
+        // 反向同步：滚动预览到末块 → 编辑器应跟到对应源行附近
+        const lastBlock = Array.from($("content").querySelectorAll("[data-src-line]")).pop();
+        const lastTop = lastBlock.getBoundingClientRect().top - fReader.getBoundingClientRect().top + fReader.scrollTop;
+        fReader.scrollTop = Math.max(0, lastTop - fReader.clientHeight * 0.25);
+        M.syncEditorToPreview();
+        results.uiPreviewReverseSync = fEd.scrollTop > 0
+          && fEd.scrollTop >= (fEd.scrollHeight - fEd.clientHeight) * 0.4; // 末块靠后，编辑器应滚到下半区
+        exitEditMode();
+        closeTab(state.activeTabId);
+      } catch (e) {
+        results.uiPreviewFollow = false;
+        results.uiPreviewReverseSync = false;
+      }
 
       // ---- 显示模式内容栏宽度 ----
             results.uiContentWide = parseFloat(getComputedStyle($("content")).maxWidth) >= 1280;
@@ -1664,6 +3366,428 @@
       closeFind();
       closeTab(state.activeTabId);
       closeTab(state.activeTabId);
+
+      // ---- find 隐藏文本过滤 + 失联标记重建 + 撤消 ----
+      results.progress = "find-undo";
+      // mermaid 源码参与检索（用户要求）：正文 1 处 + 图表源码 1 处 → 2/2；
+      // 步进到图内命中时自动展开源码，关闭查找后收回
+      M.renderDoc({ path: "C:\\t\\fm.md", name: "fm.md", dir: "C:\\t", content: "alpha here\n\n```mermaid\nflowchart TD\n  A[alpha node] --> B[done]\n```\n" });
+      $("findInput").value = "alpha";
+      doFind("alpha");
+      const fmSrc = $("content").querySelector(".mermaid-src");
+      results.uiFindMermaidCount = $("findCount").textContent === "1/2" && fmSrc.hidden === true;
+      $("findNext").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiFindMermaidReveal = $("findCount").textContent === "2/2" && fmSrc.hidden === false;
+      closeFind();
+      results.uiFindMermaidCollapse = fmSrc.hidden === true;
+      closeTab(state.activeTabId);
+      // 旧 mark 脱离文档（重渲染场景）→ findStep 自动重建后再跳
+      M.renderDoc({ path: "C:\\t\\fs.md", name: "fs.md", dir: "C:\\t", content: "alpha beta alpha\ngamma alpha" });
+      $("findInput").value = "alpha";
+      doFind("alpha");
+      state.find.matches.forEach((m) => { if (m.mark) m.mark.replaceWith(document.createTextNode(m.mark.textContent)); });
+      $("findNext").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiFindStaleRefind = $("content").querySelectorAll("mark.find-hl").length === 3
+        && $("findCount").textContent === "2/3";
+      closeFind();
+      closeTab(state.activeTabId);
+      // 撤消：替换可撤消恢复原文；栈上限 10 步
+      M.renderDoc({ path: "C:\\t\\u.md", name: "u.md", dir: "C:\\t", content: "one two\n" });
+      state.undo.length = 0;
+      $("findInput").value = "two";
+      $("replaceInput").value = "TWO";
+      $("replaceAll").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiUndoPrep = currentTab().doc.content === "one TWO\n" && state.undo.length === 1;
+      M.performUndo();
+      results.uiUndoRestore = currentTab().doc.content === "one two\n";
+      const realNow = Date.now;
+      let tick = 0;
+      Date.now = () => (tick += 1000); // 拉开间隔绕过 800ms 合并窗口
+      try { for (let i = 0; i < 12; i++) M.pushUndo(currentTab(), "步" + i); } finally { Date.now = realNow; }
+      results.uiUndoCap = state.undo.length === 10;
+      state.undo.length = 0;
+      closeTab(state.activeTabId);
+
+      // ---- 追踪编辑 ----
+      results.progress = "tracking";
+      state.cfg.trackLayerPct = 45; // 重置持久化的悬浮层占比，保证断言确定性
+      M.renderDoc({ path: "C:\\t\\tr.md", name: "tr.md", dir: "C:\\t", content: "# 追踪标题\n\n第一段内容\n\n第二段内容\n\n```py\nx=1\n```\n" });
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackToggle = $("layout").classList.contains("tracking") && $("btnTrack").classList.contains("active");
+      const trBlocks = () => Array.from($("content").querySelectorAll("[data-src-line]"));
+      const trP = trBlocks().find((el) => el.textContent === "第一段内容");
+      results.uiTrackAnchorFound = !!trP;
+      trP.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackLayerOpens = $("trackLayer").hidden === false && $("trackMask").hidden === false
+        && $("trackText").value === "第一段内容"
+        && $("trackLabel").textContent === "编辑块 · L3–L3";
+      // 悬浮层尺寸下限：宽高各 ≥ 窗口对应维度的 45%（默认占比）
+      const tlRect = $("trackLayer").getBoundingClientRect();
+      results.uiTrackLayerSize = tlRect.width >= window.innerWidth * 0.45 - 1
+        && tlRect.height >= window.innerHeight * 0.45 - 1;
+      // 头部 ± 调节：步进 5%，当前会话即时生效并持久化
+      $("trackSizeUp").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackLayerSizeAdjust = $("trackSizeLabel").textContent === "50%"
+        && state.cfg.trackLayerPct === 50
+        && $("trackLayer").getBoundingClientRect().width >= window.innerWidth * 0.5 - 1;
+      $("trackSizeDown").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackLayerSizeRestore = $("trackSizeLabel").textContent === "45%"
+        && state.cfg.trackLayerPct === 45;
+      // 块内文字大小调节（先重置持久化配置保证确定性）
+      state.cfg.trackFontSize = null;
+      $("trackFontUp").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackFontAdjust = $("trackFontLabel").textContent === "14px"
+        && $("trackText").style.fontSize === "14px"
+        && state.cfg.trackFontSize === 14;
+      $("trackFontDown").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackFontRestore = $("trackFontLabel").textContent === "13px"
+        && $("trackText").style.fontSize === "13px"
+        && state.cfg.trackFontSize === 13;
+      $("trackText").value = "第一段内容（已修改）";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackSave = currentTab().doc.content.includes("第一段内容（已修改）")
+        && $("content").textContent.includes("第一段内容（已修改）")
+        && $("trackLayer").hidden === true
+        && $("layout").classList.contains("tracking"); // 保存后模式保持开启
+      results.uiTrackDirty = isDirty(currentTab());
+      // Esc = 保存并关闭
+      const trP2 = trBlocks().find((el) => el.textContent === "第二段内容");
+      trP2.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "第二段内容（Esc 提交）";
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      results.uiTrackEscCommit = currentTab().doc.content.includes("第二段内容（Esc 提交）")
+        && $("trackLayer").hidden === true;
+      // 取消还原
+      const trP3 = trBlocks().find((el) => el.textContent === "第二段内容（Esc 提交）");
+      trP3.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const beforeCancel = currentTab().doc.content;
+      $("trackText").value = "这段不应被写入";
+      $("trackCancel").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTrackCancel = currentTab().doc.content === beforeCancel && $("trackLayer").hidden === true;
+      // 单会话：开新会话自动提交旧会话
+      trBlocks()[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "# 追踪标题（会话A）";
+      const trB = trBlocks().find((el) => el.textContent === "第一段内容（已修改）");
+      M.openTrackSession(trB);
+      results.uiTrackSingleSession = currentTab().doc.content.includes("会话A")
+        && state.trackSession && state.trackSession.blockEl === trB;
+      M.closeTrackSession(false);
+      // 互斥：进编辑模式先提交会话并关闭追踪
+      trBlocks()[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "# 追踪标题（互斥提交）";
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "e", ctrlKey: true, bubbles: true, cancelable: true }));
+      results.uiTrackMutex = state.editMode === true
+        && !$("layout").classList.contains("tracking")
+        && !$("btnTrack").classList.contains("active")
+        && currentTab().doc.content.includes("互斥提交");
+      exitEditMode();
+      results.uiTrackOff = !$("layout").classList.contains("tracking");
+      closeTab(state.activeTabId);
+
+      // ---- 嵌套结构点击内层：解析到最外层真实锚点块（伪锚点回归防线） ----
+      results.progress = "nested-track";
+      M.renderDoc({ path: "C:\\t\\nest.md", name: "nest.md", dir: "C:\\t", content: "# 标题\n\n- 外层列表项：\n\n  > 1. 内层条目甲\n  > 2. 内层条目乙\n\n尾段。\n" });
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const nestInner = [...$("content").querySelectorAll("blockquote li, blockquote p, li blockquote")]
+        .find((e) => e.textContent.includes("内层条目甲"));
+      results.uiTrackNestedNoFakeAnchor = nestInner == null || nestInner.closest("[data-src-line]").getAttribute("data-src-line") === "2";
+      if (nestInner) {
+        nestInner.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        results.uiTrackNestedResolvesOuter = state.trackSession != null
+          && state.trackSession.start === 2
+          && state.trackSession.original.includes("外层列表项")
+          && state.trackSession.original.includes("内层条目甲");
+        $("trackCancel").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      }
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true })); // 关追踪
+      closeTab(state.activeTabId);
+
+      // ---- 修订/批注（v1.1.0） ----
+      results.progress = "revision";
+      state.cfg.trackLayerPct = 45;
+      M.renderDoc({ path: "C:\\t\\rv.md", name: "rv.md", dir: "C:\\t", content: "# 计划\n\n第一段原始内容。\n\n第二段原始内容。\n\n第三段原始内容。\n" });
+      $("btnRev").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiRevToggle = $("layout").classList.contains("revising") && $("layout").classList.contains("tracking");
+      const rvTab = currentTab();
+      const rvBlocks = () => [...$("content").querySelectorAll("[data-src-line]")];
+      // 修订保存：正文不动、生成待审修订、浮层按钮变「保存修订」
+      rvBlocks().find((e) => e.textContent === "第一段原始内容。").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiRevSaveLabel = $("trackSave").textContent === "保存修订" && $("trackComment").hidden === false;
+      $("trackText").value = "第一段已被修订，新增一句。";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiRevSaveCreatesRevision = rvTab.doc.content.includes("第一段原始内容。")
+        && rvTab.rev.revisions.length === 1
+        && rvTab.rev.revisions[0].oldSrc === "第一段原始内容。"
+        && rvTab.rev.revisions[0].newSrc === "第一段已被修订，新增一句。";
+      results.uiRevMarkedRender = !!$("content").querySelector("ins") && !!$("content").querySelector("del");
+      // 同块再改：oldSrc 恒定、newSrc 更新（预填 newSrc 继续编辑）
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "2").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiRevPrefill = $("trackText").value === "第一段已被修订，新增一句。";
+      $("trackText").value = "第一段二次修订。";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiRevUpdateSameBlock = rvTab.rev.revisions.length === 1
+        && rvTab.rev.revisions[0].oldSrc === "第一段原始内容。"
+        && rvTab.rev.revisions[0].newSrc === "第一段二次修订。";
+      // 第二条修订（第三段，行 6）+ 批注（第二段，行 4）
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "6").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "第三段修订内容。";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "4").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackComment").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiCmtAdd = rvTab.rev.comments.length === 1
+        && rvTab.rev.comments[0].line === 4
+        && rvTab.rev.comments[0].quote === "第二段原始内容。"
+        && !!$("content").querySelector(".cmt-host");
+      M.addCommentReply(rvTab, "c1", "请确认措辞");
+      results.uiCmtReply = rvTab.rev.comments[0].replies.length === 1
+        && rvTab.rev.comments[0].replies[0].text === "请确认措辞";
+      M.setCommentResolved(rvTab, "c1", true);
+      results.uiCmtResolve = rvTab.rev.comments[0].resolved === true && !$("content").querySelector(".cmt-host");
+      // 接受行 2 修订（新源 3 行，delta +2）→ 行 6 修订平移到 8、批注平移到 6
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "2").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "第一段二次修订。\n\n新增的段落。";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      M.acceptRevision(rvTab, rvTab.rev.revisions.find((r) => r.line === 2));
+      results.uiRevAccept = rvTab.doc.content.includes("第一段二次修订。") && rvTab.doc.content.includes("新增的段落。")
+        && rvTab.rev.revisions.length === 1 && rvTab.rev.revisions[0].line === 8
+        && rvTab.rev.comments[0].line === 6;
+      // 拒绝剩余修订：正文不变、记录清零
+      const beforeReject = rvTab.doc.content;
+      M.rejectRevision(rvTab, rvTab.rev.revisions[0]);
+      results.uiRevReject = rvTab.doc.content === beforeReject && rvTab.rev.revisions.length === 0;
+      // 侧边批注栏：统计与卡片（修订卡片含接受/拒绝按钮）
+      M.renderDoc({ path: "C:\\t\\rv2.md", name: "rv2.md", dir: "C:\\t", content: "# 审阅\n\n目标段落。\n" });
+      const rv2Tab = currentTab();
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "2").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackText").value = "目标段落已修订。";
+      $("trackSave").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      // 重开会话再添加批注（trackComment 依赖打开中的追踪会话）
+      rvBlocks().find((e) => e.getAttribute("data-src-line") === "2").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      $("trackComment").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiMarginCards = $("revMargin").hidden === false
+        && $("revMargin").querySelector(".rm-stats").textContent.includes("1 修订 · 1 批注")
+        && $("revMargin").querySelectorAll(".rm-card.rm-rev").length === 1
+        && $("revMargin").querySelectorAll(".rm-card.rm-cmt").length === 1
+        && $("revMargin").querySelector(".rm-card.rm-rev").textContent.includes("接受")
+        && $("revMargin").querySelector(".rm-card.rm-rev").textContent.includes("拒绝");
+      // 嵌入回写：serializeDoc 含数据块；无数据不写块
+      const ser = M.serializeDoc(rv2Tab);
+      results.uiEmbedRoundtrip = ser.includes("```mdr-rev\n")
+        && ser.includes("\"revisions\"") && ser.trimEnd().endsWith("```")
+        && M.serializeDoc({ doc: { content: "# 纯净\n" }, rev: { revisions: [], comments: [] } }) === "# 纯净\n";
+      // 嵌入加载：normalizeDoc 剥离块 → doc._rev → loadTabRev 装载
+      const embDoc = M.normalizeDoc({ path: "C:\\t\\emb.md", name: "emb.md", dir: "C:\\t", content: "# 嵌入\n\n正文段落。\n\n```mdr-rev\n{\"version\":1,\"revisions\":[{\"id\":\"r1\",\"line\":2,\"oldSrc\":\"正文段落。\",\"newSrc\":\"已改。\",\"author\":\"a\",\"time\":\"t\",\"status\":\"pending\"}],\"comments\":[]}\n```\n" });
+      results.uiEmbedStrip = embDoc.content === "# 嵌入\n\n正文段落。\n" && embDoc._rev != null && embDoc._rev.revisions.length === 1;
+      M.deleteComment(rv2Tab, "c1");
+      results.uiCmtDelete = rv2Tab.rev.comments.length === 0;
+      M.rejectRevision(rv2Tab, rv2Tab.rev.revisions[0]);
+      $("btnRev").dispatchEvent(new MouseEvent("click", { bubbles: true })); // 关修订模式
+      results.uiRevOff = !$("layout").classList.contains("revising");
+      closeTab(state.activeTabId);
+      switchTab("files");
+
+      // ---- 快捷键设置对话框 ----
+      results.progress = "shortcuts";
+      M.openShortcutDialog();
+      results.uiScDialog = $("shortcutModal").hidden === false
+        && $("scList").querySelectorAll(".sc-row").length === COMMANDS.length;
+      const themeRow = $("scList").querySelector('.sc-row[data-id="view.theme"]');
+      themeRow.querySelector(".sc-btn").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ctrlKey: true, bubbles: true, cancelable: true }));
+      results.uiScCapture = keyOf("view.theme") === "Ctrl+J"
+        && (state.cfg.shortcuts || {})["view.theme"] === "Ctrl+J"; // 扁平 map：键 = 命令 id
+      // 新键生效、旧键失效
+      const kt0 = document.documentElement.getAttribute("data-theme");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ctrlKey: true, bubbles: true, cancelable: true }));
+      results.uiScNewKeyWorks = document.documentElement.getAttribute("data-theme") !== kt0;
+      const kt1 = document.documentElement.getAttribute("data-theme");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "d", ctrlKey: true, bubbles: true, cancelable: true }));
+      results.uiScOldKeyDead = document.documentElement.getAttribute("data-theme") === kt1; // 旧键不再切换
+      // 冲突拒绝：zoomReset 改为 Ctrl+J（已被 theme 占用）
+      const zrRow = $("scList").querySelector('.sc-row[data-id="view.zoomReset"]');
+      zrRow.querySelector(".sc-btn").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ctrlKey: true, bubbles: true, cancelable: true }));
+      results.uiScConflict = keyOf("view.zoomReset") === "Ctrl+0"
+        && $("scHint").textContent.includes("冲突");
+      // 全部恢复默认 + 关闭
+      $("scResetAll").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiScResetAll = keyOf("view.theme") === "Ctrl+D"
+        && Object.keys(state.cfg.shortcuts || {}).length === 0;
+      $("scClose").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiScClose = $("shortcutModal").hidden === true;
+
+      // ---- 侧栏边缘收起箭头 ----
+      results.progress = "sidebar-edge";
+      results.uiSidebarEdge = !!$("sidebarEdge") && $("sidebarEdge").parentElement.id === "layout";
+      $("sidebarEdge").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiSidebarEdgeHide = $("layout").classList.contains("sidebar-hidden");
+      $("sidebarEdge").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiSidebarEdgeShow = !$("layout").classList.contains("sidebar-hidden");
+
+      // ---- 格式化工具栏（v1.6.0） ----
+      results.progress = "fmt-bar";
+      results.uiFmtBarBuilt = $("fmtBar").querySelectorAll(".fmt-btn").length === FMT_ACTIONS.filter((a) => !a.sep).length
+        && $("trackFmtBar").querySelectorAll(".fmt-btn").length === FMT_ACTIONS.filter((a) => !a.sep).length;
+      M.renderDoc({ path: "C:\\t\\fmt.md", name: "fmt.md", dir: "C:\\t", content: "# 格式化\n\n普通段落文字。\n" });
+      newFile(); // 直接进入编辑模式
+      const ed = $("editor");
+      ed.value = "# 格式化\n\n普通段落文字。\n";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      // 加粗：选中"普通段落文字"
+      const boldStart = ed.value.indexOf("普通段落文字");
+      ed.setSelectionRange(boldStart, boldStart + 6);
+      M.applyFmt("editor", "bold");
+      results.uiFmtBold = ed.value.includes("**普通段落文字**");
+      // 再点一次 = 剥除（切换）
+      ed.setSelectionRange(boldStart + 2, boldStart + 8);
+      M.applyFmt("editor", "bold");
+      results.uiFmtBoldToggle = ed.value.includes("普通段落文字。") && !ed.value.includes("**");
+      // 标题前缀
+      const hStart = ed.value.indexOf("普通段落文字");
+      ed.setSelectionRange(hStart, hStart + 6);
+      M.applyFmt("editor", "h2");
+      results.uiFmtH2 = ed.value.includes("\n## 普通段落文字");
+      // 有序列表多行编号
+      ed.value = "甲行\n乙行\n丙行";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.setSelectionRange(0, ed.value.length);
+      M.applyFmt("editor", "ol");
+      results.uiFmtOl = ed.value === "1. 甲行\n2. 乙行\n3. 丙行";
+      M.applyFmt("editor", "ol"); // 再点剥除
+      results.uiFmtOlToggle = ed.value === "甲行\n乙行\n丙行";
+      // 居中容器：写入 → 渲染出 .md-center
+      ed.value = "# 格式化\n\n:::center\n居中一行 **加粗**\n:::\n";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      M.renderPreviewNow();
+      results.uiFmtCenterRender = !!$("content").querySelector(".md-center")
+        && $("content").querySelector(".md-center").textContent.includes("居中一行");
+      // 居中切换剥除
+      const cStart = ed.value.indexOf(":::center");
+      ed.setSelectionRange(cStart, ed.value.indexOf(":::", cStart + 3) + 3);
+      M.applyFmt("editor", "center");
+      results.uiFmtCenterToggle = !ed.value.includes(":::center") && ed.value.includes("居中一行");
+      // 链接：选中文本 → [文本](https://)
+      ed.value = "去这里看看";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.setSelectionRange(0, 5);
+      M.applyFmt("editor", "link");
+      results.uiFmtLink = ed.value === "[去这里看看](https://)";
+      // 表格模板插入
+      ed.value = "";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      M.applyFmt("editor", "table");
+      results.uiFmtTable = ed.value.startsWith("| 列一 | 列二 | 列三 |");
+      // 工具栏按钮点击链路（模拟点击加粗按钮）
+      ed.value = "点击加粗";
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      const lastU = state.undo[state.undo.length - 1];
+      if (lastU) lastU.at = Date.now() - 2000; // 拨老时间戳：强制下一步独立成栈
+      ed.setSelectionRange(0, 4);
+      $("fmtBar").querySelector('.fmt-btn[data-fmt="bold"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiFmtBtnClick = ed.value === "**点击加粗**";
+      // 撤消接入：工具栏编辑可 Ctrl+Z 回退
+      M.performUndo();
+      results.uiFmtUndo = ed.value === "点击加粗";
+      // 追踪层工具栏作用于 trackText
+      M.renderDoc({ path: "C:\\t\\trf.md", name: "trf.md", dir: "C:\\t", content: "# 追踪\n\n目标段落内容。\n" });
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      M.openTrackSession($("content").querySelector("[data-src-line]"));
+      const tta = $("trackText");
+      tta.setSelectionRange(0, tta.value.length);
+      M.applyFmt("trackText", "bold");
+      results.uiFmtTrack = tta.value.includes("**") && $("trackFmtBar").querySelectorAll(".fmt-btn").length > 0;
+      M.closeTrackSession(false);
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true })); // 退出追踪模式
+      exitEditMode();
+      while (state.tabs.length) closeTab(state.tabs[0].id);
+
+      // ---- 打印 CSS：菜单栏隐藏 + mermaid 打印适配（v1.6.0） ----
+      results.progress = "print-css";
+      const findPrintRule = (needle) => {
+        for (const sheet of document.styleSheets) {
+          let rules;
+          try { rules = sheet.cssRules; } catch (e) { continue; }
+          for (const r of rules) {
+            if (r.media && Array.from(r.cssRules).some((c) => (c.selectorText || "").includes(needle))) return r;
+          }
+        }
+        return null;
+      };
+      results.uiPrintMenubarCss = !!findPrintRule(".menubar");
+      const printMermaid = findPrintRule(".mermaid-svg svg");
+      results.uiPrintMermaidCss = !!printMermaid
+        && Array.from(printMermaid.cssRules).some((c) => c.style && c.style.getPropertyValue("max-width") !== "");
+
+      // ---- 追踪会话内撤消 + DOCX 导出模型（v1.7.0） ----
+      results.progress = "track-undo-docx";
+      M.renderDoc({ path: "C:\\t\\tu.md", name: "tu.md", dir: "C:\\t", content: "# 追踪撤消\n\n原始段落内容。\n" });
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      M.openTrackSession($("content").querySelector("[data-src-line]"));
+      const tta2 = $("trackText");
+      const tuOriginal = tta2.value;
+      tta2.value = "改过的内容"; // 模拟键入（input 事件走会话撤消栈）
+      tta2.dispatchEvent(new Event("input", { bubbles: true }));
+      M.performTrackUndo();
+      results.uiTrackUndo = tta2.value === tuOriginal;
+      // 会话内撤消不动正文
+      results.uiTrackUndoIsolated = currentTab().doc.content.includes("原始段落内容");
+      // 工具栏改动同样可撤消
+      tta2.setSelectionRange(0, tta2.value.length);
+      M.applyFmt("trackText", "bold");
+      results.uiTrackUndoPrep = tta2.value.startsWith("**");
+      M.performTrackUndo();
+      results.uiTrackUndoFmt = tta2.value === tuOriginal;
+      M.closeTrackSession(false);
+      $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      // DOCX 模型：标题/加粗/链接/居中/列表/表格/代码
+      M.renderDoc({ path: "C:\\t\\dx.md", name: "dx.md", dir: "C:\\t", content: "# 标题一\n\n正文 **加粗** *斜体* [链接](https://a.com)\n\n:::center\n居中段\n:::\n\n- 项目甲\n- 项目乙\n\n| 表头 | 列二 |\n| --- | --- |\n| 甲 | 乙 |\n\n```py\nx=1\n```\n" });
+      const dmBlocks = M.buildDocxModel().blocks;
+      results.uiDocxModel = dmBlocks[0].t === "h" && dmBlocks[0].level === 1
+        && dmBlocks[1].t === "p" && dmBlocks[1].runs.some((r) => r.bold)
+        && dmBlocks[1].runs.some((r) => r.href === "https://a.com")
+        && dmBlocks[2].t === "p" && dmBlocks[2].align === "center"
+        && dmBlocks.filter((b) => b.t === "li").length === 2
+        && dmBlocks.some((b) => b.t === "table" && b.rows[0][0].header)
+        && dmBlocks.some((b) => b.t === "code" && b.text.includes("x=1"));
+      // 桥接方法已注册
+      results.uiExportDocxBridge = typeof api().export_docx === "function";
+      // 菜单点击链路：文件 → 导出 DOCX（桥接被调用且菜单关闭）
+      const A0 = api();
+      const origExport = A0.export_docx;
+      let exportCalled = false;
+      A0.export_docx = function () { exportCalled = true; return Promise.resolve({ ok: false, error: "canceled" }); };
+      M.renderDoc({ path: "C:\\t\\menu.md", name: "menu.md", dir: "C:\\t", content: "# 菜单\n\n内容。\n" });
+      const fileMenu = document.querySelector("#menubar .menubar-menu");
+      fileMenu.querySelector(".menubar-top").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const docxEntry = fileMenu.querySelector('.menubar-entry[data-action="file.exportDocx"]');
+      docxEntry.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiExportDocxMenu = exportCalled && !fileMenu.classList.contains("open");
+      A0.export_docx = origExport;
+      while (state.tabs.length) closeTab(state.tabs[0].id);
+      // DOCX 导出修复回归：<center> 标题 / <h3 align> / mermaid SVG 捕获 / data URI 图片
+      // （懒加载图片不阻塞导出的 decode 竞速修复，由实机 CDP 验证覆盖，见 INVENTORY。）
+      M.renderDoc({ path: "C:\\t\\cx.md", name: "cx.md", dir: "C:\\t", content:
+        "# 居中测试\n\n<center>表1 测试表标题</center>\n\n<h3 align=\"center\">图1 居中图题</h3>\n\n```mermaid\nflowchart LR\n    A --> B\n```\n\n![测试图](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)\n" });
+      // mermaid 渲染是异步的，自检同步阶段注入假 SVG 模拟渲染完成后的 DOM
+      const mb = $("content").querySelector(".mermaid-block");
+      if (mb && !mb.querySelector(".mermaid-svg")) {
+        const holder = document.createElement("div");
+        holder.className = "mermaid-svg";
+        holder.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" width="120" height="40"><rect x="1" y="1" width="118" height="38" fill="#fff"/><text x="10" y="25" font-size="12">A</text></svg>';
+        mb.appendChild(holder);
+      }
+      const dm2 = M.buildDocxModel().blocks;
+      // pngMap 路径：canvas 预栅格化的 PNG 进模型 img 字段
+      const mmdSvgEl = $("content").querySelector(".mermaid-block .mermaid-svg svg");
+      const dm2map = mmdSvgEl ? new Map([[mmdSvgEl, { png: "data:image/png;base64,iVBORw0KGgo=", w: 12, h: 5 }]]) : new Map();
+      const dm2png = M.buildDocxModel(dm2map).blocks;
+      results.uiDocxFixes =
+        dm2.some((b) => b.t === "p" && b.align === "center" && b.runs.some((r) => (r.text || "").includes("表1")))
+        && dm2.some((b) => b.t === "h" && b.level === 3 && b.align === "center")
+        && dm2.some((b) => b.t === "mermaid" && (b.svg || "").includes("<svg") && (b.text || "").includes("flowchart") && (b.w || 0) > 0 && (b.h || 0) > 0)
+        && dm2png.some((b) => b.t === "mermaid" && (b.img || "").startsWith("data:image/png") && b.w === 12 && b.h === 5)
+        && dm2.some((b) => b.runs && b.runs.some((r) => r.img && r.img.startsWith("data:image/png")));
+      while (state.tabs.length) closeTab(state.tabs[0].id);
       }
 
       results.total = Object.keys(results).filter((k) => k !== "error").every((k) => results[k]) && !results.error;

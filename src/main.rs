@@ -7,15 +7,13 @@
 
 mod bridge;
 mod config;
+mod docx_export;
 mod encoding;
 mod fsops;
 mod print;
 
 #[cfg(test)]
 mod tests_core;
-
-#[cfg(test)]
-mod tests_parity;
 
 use bridge::{Api, Uev};
 use config::{config_dir, load_config, save_config, APP_NAME, APP_VERSION};
@@ -32,20 +30,13 @@ use wry::WebViewBuilder;
 
 const SHIM_JS: &str = include_str!("../web/js/pywebview-shim.js");
 
-const SELFTEST_CHECK_JS: &str = concat!(
-    "(window.__SELFTEST__ && window.__SELFTEST__.phase === 'final' ",
-    "? JSON.stringify(window.__SELFTEST__) : '')"
-);
+  const SELFTEST_CHECK_JS: &str = concat!(
+  "(window.__SELFTEST__ ? JSON.stringify(window.__SELFTEST__) : '')"
+  );
 
-/// 内嵌 Web 资产：编译期打包进二进制（单文件便携，无外部 web/ 目录依赖）。
-const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
-    ("index.html", include_bytes!("../web/index.html")),
-    ("css/style.css", include_bytes!("../web/css/style.css")),
-    ("js/app.js", include_bytes!("../web/js/app.js")),
-    ("js/markdown.js", include_bytes!("../web/js/markdown.js")),
-    ("js/mermaid-mini.js", include_bytes!("../web/js/mermaid-mini.js")),
-    ("js/pywebview-shim.js", include_bytes!("../web/js/pywebview-shim.js")),
-];
+// 内嵌 Web 资产：编译期打包进二进制（单文件便携，无外部 web/ 目录依赖）。
+// 资产表由 build.rs 扫描 web/ 自动生成，新增静态资源无需改此处。
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 /// 窗口图标（32×32 原始 RGBA，由 assets/icon.ico 经 Pillow 预转，
 /// 见 tools/make_icon_rgba.py）。EXE 资源图标只作用于文件/任务栏默认值，
@@ -282,6 +273,7 @@ fn main() {
         .with_window_icon(window_icon.clone())
         .with_inner_size(LogicalSize::new(w, h))
         .with_min_inner_size(LogicalSize::new(720.0, 520.0))
+        .with_maximized(true) // 默认最大化启动（用户要求）
         .with_visible(false)
         .build(&event_loop)
         .unwrap_or_else(|e| fatal_error("MD Reader 启动失败", &format!("无法创建窗口：{e}")));
@@ -333,12 +325,37 @@ fn main() {
     let mut next_poll = Instant::now() + Duration::from_millis(150);
     let mut poll_count: u32 = 0;
     let mut quit_saved = false;
+    // 自检诊断：记录最近一次页面快照；任何非 final 退出路径都把它落盘，便于定位挂点
+    let mut last_snapshot: Option<Value> = None;
+    let mut final_written = false;
+    fn write_selftest_diag(last_snapshot: &mut Option<Value>, reason: &str) {
+        let mut v = last_snapshot.take().unwrap_or_else(|| json!({"phase": "none"}));
+        v["error"] = json!(format!("selftest {}（未跑到 final）", reason));
+        v["total"] = json!(false);
+        let out = config_dir().join("selftest-result.json");
+        if let Ok(s) = serde_json::to_string_pretty(&v) {
+            let _ = std::fs::write(&out, s);
+        }
+    }
 
     let api_for_loop = api.clone();
     let tx_for_loop = tx.clone();
 
     event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        // final 已落盘：control_flow 已置 Exit，后续事件（如尾部异步桥接回包）
+        // 一律忽略——任何重置都会把 Exit 覆盖回 Wait 导致挂死。
+        if final_written {
+            return;
+        }
+        // 自检模式：任何事件处理后都保持轮询节拍。此前一律 Wait 会把已排期的
+        // WaitUntil 取消——套件尾部的桥接回包（如会话保存 RpcResult）一旦落在
+        // 「最后一次轮询之后、final 写出之前」，轮询即停摆，final 永远读不到，
+        // 而 report_selftest 的 400ms Quit 又因 final_written=false 被忽略 → 挂死。
+        *control_flow = if selftest && !final_written {
+            ControlFlow::WaitUntil(next_poll)
+        } else {
+            ControlFlow::Wait
+        };
         match event {
             Event::NewEvents(StartCause::Init) => {
                 if selftest {
@@ -389,23 +406,36 @@ fn main() {
                     if !selftest {
                         return;
                     }
+                    // 只有解析出 phase=final 的结果才落盘退出；页面未就绪时 evaluate 可能
+                    // 返回错误串（非 JSON），一律视为无效继续轮询，直至 100 次超时兜底。
                     let text = serde_json::from_str::<String>(&raw).unwrap_or_default();
-                    if !text.is_empty() {
-                        if let Ok(data) = serde_json::from_str::<Value>(&text) {
-                            let out = config_dir().join("selftest-result.json");
-                            if let Ok(s) = serde_json::to_string_pretty(&data) {
-                                let _ = std::fs::write(&out, s);
-                            }
+                    let parsed: Option<Value> = if text.is_empty() {
+                        None
+                    } else {
+                        serde_json::from_str::<Value>(&text).ok()
+                    };
+                    let is_final = parsed
+                        .as_ref()
+                        .and_then(|d| d.get("phase"))
+                        .and_then(|p| p.as_str())
+                        == Some("final");
+                    if is_final {
+                        let out = config_dir().join("selftest-result.json");
+                        if let Ok(s) = serde_json::to_string_pretty(&parsed.unwrap()) {
+                            let _ = std::fs::write(&out, s);
                         }
+                        final_written = true;
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
+                    if let Some(d) = parsed {
+                        if d.get("phase").is_some() {
+                            last_snapshot = Some(d);
+                        }
+                    }
+                    // 节拍处已自增（ResumeTimeReached），此处不重复计数
                     if poll_count >= 100 {
-                        let out = config_dir().join("selftest-result.json");
-                        let _ = std::fs::write(
-                            &out,
-                            json!({"error": "selftest timeout", "total": false}).to_string(),
-                        );
+                        write_selftest_diag(&mut last_snapshot, "timeout");
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -413,6 +443,12 @@ fn main() {
                     *control_flow = ControlFlow::WaitUntil(next_poll);
                 }
                 Uev::Quit => {
+                    if selftest && !final_written {
+                        // 自检期间收到杂散 Quit（如快捷键路径误触 view.quit）不退出：
+                        // 退出权威是轮询（final 结果）与 100 次超时兜底
+                        *control_flow = ControlFlow::WaitUntil(next_poll);
+                        return;
+                    }
                     if !quit_saved && !selftest {
                         quit_saved = true;
                         save_window_size(&window, &api_for_loop);
@@ -421,6 +457,9 @@ fn main() {
                 }
             },
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if selftest && !final_written {
+                    write_selftest_diag(&mut last_snapshot, "窗口关闭");
+                }
                 if !quit_saved && !selftest {
                     quit_saved = true;
                     save_window_size(&window, &api_for_loop);

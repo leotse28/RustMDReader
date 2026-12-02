@@ -34,7 +34,7 @@ pub struct Api {
     pub open_paths: Vec<String>,
 }
 
-const UI_METHODS: &[&str] = &["pick_file", "pick_folder", "save_file_as", "print_to_pdf"];
+const UI_METHODS: &[&str] = &["pick_file", "pick_folder", "pick_image", "save_file_as", "print_to_pdf", "export_docx"];
 
 pub fn is_ui_method(method: &str) -> bool {
     UI_METHODS.contains(&method)
@@ -84,6 +84,7 @@ impl Api {
             }
             "pick_file" => self.pick_file(ui.ok_or("窗口未就绪")?),
             "pick_folder" => self.pick_folder(ui.ok_or("窗口未就绪")?),
+            "pick_image" => Ok(Self::pick_image(ui.ok_or("窗口未就绪")?)),
             "open_path" => self.open_path(&arg_str(args, 0)),
             "reload_doc" => self.reload_doc(&arg_str(args, 0)),
             "list_folder" => Ok(list_folder(Path::new(&arg_str(args, 0)))),
@@ -95,10 +96,14 @@ impl Api {
                 .map(Value::String)
                 .unwrap_or(Value::Null)),
             "save_file" => self.save_file_rpc(&arg_str(args, 0), &arg_str(args, 1)),
+    "read_sidecar" => Ok(self.read_sidecar(&arg_str(args, 0))),
+    "write_sidecar" => self.write_sidecar(&arg_str(args, 0), &arg_str(args, 1)),
+    "remove_sidecar" => Ok(self.remove_sidecar(&arg_str(args, 0))),
             "save_file_as" => {
                 self.save_file_as(&arg_str(args, 0), &arg_str(args, 1), ui.ok_or("窗口未就绪")?)
             }
             "print_to_pdf" => print::print_to_pdf(ui.ok_or("窗口未就绪")?.webview, &arg_str(args, 0)),
+            "export_docx" => self.export_docx_rpc(ui.ok_or("窗口未就绪")?, &arg_str(args, 0), &arg_str(args, 1)),
             "quit_app" => {
                 let _ = tx.send(Uev::Quit);
                 Ok(Value::Bool(true))
@@ -135,12 +140,16 @@ impl Api {
             }
             "report_selftest" => {
                 let results = args.first().cloned().unwrap_or(Value::Null);
+                // 仅 final 结果触发退出兜底：early 阶段（DOMContentLoaded）也会调用本方法，
+                // 若一律 400ms 后 Quit，会在 final 阶段（pywebviewready+300ms+套件）完成前
+                // 把应用杀掉——自检间歇性只留下 early 结果的元凶。
+                let is_final = results.get("phase").and_then(|p| p.as_str()) == Some("final");
                 let out = config::config_dir().join("selftest-result.json");
                 let ok = serde_json::to_string_pretty(&results)
                     .map_err(|e| e.to_string())
                     .and_then(|s| fs::write(&out, s).map_err(|e| e.to_string()))
                     .is_ok();
-                if ok {
+                if ok && is_final {
                     let tx2 = tx.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(400));
@@ -247,6 +256,21 @@ impl Api {
         }
     }
 
+    // 图片选择对话框：只返回路径不打开文档（供格式化工具栏"插入图片"使用）
+    fn pick_image(ui: &UiCtx) -> Value {
+        let picked = rfd::FileDialog::new()
+            .set_parent(ui.window)
+            .add_filter(
+                "图片",
+                &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"],
+            )
+            .pick_file();
+        match picked {
+            None => Value::Null,
+            Some(p) => Value::String(p.to_string_lossy().into_owned()),
+        }
+    }
+
     fn pick_folder(&mut self, ui: &UiCtx) -> Result<Value, String> {
         let picked = rfd::FileDialog::new().set_parent(ui.window).pick_folder();
         match picked {
@@ -269,6 +293,41 @@ impl Api {
         self.load_doc(&norm_path(p))
     }
 
+    /// 读取文档侧车文件（<path>.rev.json，修订/批注数据）；不存在或损坏返回 Null。
+    /// 容忍 UTF-8 BOM（手工编辑场景，与 Python 版 utf-8-sig 哲学一致）
+    fn read_sidecar(&self, path: &str) -> Value {
+        let sidecar = PathBuf::from(format!("{}.rev.json", path));
+        match fs::read_to_string(&sidecar) {
+            Ok(mut s) => {
+                if s.starts_with('\u{feff}') {
+                    s.remove(0);
+                }
+                serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+            }
+            Err(_) => Value::Null,
+        }
+    }
+
+    /// 原子写入侧车文件（修订/批注数据，与 md 同目录同名 + .rev.json）
+    fn write_sidecar(&mut self, path: &str, json: &str) -> Result<Value, String> {
+        let p = Path::new(path);
+        if p.file_name().is_none() {
+            return Err("invalid path".into());
+        }
+        let sidecar = PathBuf::from(format!("{}.rev.json", p.display()));
+        save_file(&sidecar, json).map_err(|e| e.to_string())?;
+        Ok(Value::Bool(true))
+    }
+
+    /// 删除旧侧车文件（v1.2.0 起数据嵌入 md，迁移后清理）；不存在返回 false
+    fn remove_sidecar(&self, path: &str) -> Value {
+        let sidecar = PathBuf::from(format!("{}.rev.json", path));
+        match fs::remove_file(&sidecar) {
+            Ok(()) => Value::Bool(true),
+            Err(_) => Value::Bool(false),
+        }
+    }
+
     fn save_file_as(&mut self, content: &str, suggested: &str, ui: &UiCtx) -> Result<Value, String> {
         let name = if suggested.is_empty() { "未命名.md" } else { suggested };
         let picked = rfd::FileDialog::new()
@@ -286,5 +345,24 @@ impl Api {
         }
         save_file(Path::new(&path), content).map_err(|e| e.to_string())?;
         self.load_doc(&norm_path(Path::new(&path)))
+    }
+
+    // 导出 DOCX：SaveFileDialog（默认文档名）→ 前端模型 → docx-rs 生成 → 打开文件
+    fn export_docx_rpc(&mut self, ui: &UiCtx, suggested: &str, model_json: &str) -> Result<Value, String> {
+        let picked = rfd::FileDialog::new()
+            .set_parent(ui.window)
+            .add_filter("Word 文档", &["docx"])
+            .set_title("导出 DOCX")
+            .set_file_name(suggested)
+            .save_file();
+        let Some(p) = picked else { return Ok(json!({"ok": false, "error": "canceled"})) };
+        let path_str = p.to_string_lossy().into_owned();
+        let model: Value =
+            serde_json::from_str(model_json).map_err(|e| format!("模型解析失败：{e}"))?;
+        crate::docx_export::export_docx(&path_str, &model)?;
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &path_str])
+            .spawn();
+        Ok(json!({"ok": true, "path": path_str}))
     }
 }

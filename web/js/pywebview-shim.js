@@ -12,10 +12,11 @@
   var METHODS = [
     "get_config", "set_config", "get_version",
     "take_startup_file", "take_dropped",
-    "pick_file", "pick_folder",
+    "pick_file", "pick_folder", "pick_image",
     "open_path", "reload_doc", "list_folder", "list_subfolder",
     "read_asset", "save_file", "save_file_as",
-    "print_to_pdf", "quit_app", "open_external", "show_in_explorer",
+    "read_sidecar", "write_sidecar", "remove_sidecar",
+    "print_to_pdf", "export_docx", "quit_app", "open_external", "show_in_explorer",
     "handle_drop", "report_selftest"
   ];
   function call(method, args) {

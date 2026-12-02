@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "mdreader"
-version = "1.0.0"
+version = "1.9.1"
 edition = "2024"
 description = "MD Reader - 杞婚噺渚挎惡鐨?Windows Markdown 闃呰鍣紙Rust + WebView2 鐗堬級"
 
@@ -15,6 +15,8 @@ tao = "0.37.2"
 webview2-com = "0.39"
 windows-core = "0.62"
 wry = "0.57.2"
+docx-rs = "0.4"
+resvg = "0.50.0"
 
 [profile.release]
 opt-level = "s"
