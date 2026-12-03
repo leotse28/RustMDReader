@@ -1,6 +1,6 @@
 [package]
 name = "mdreader"
-version = "1.9.1"
+version = "1.9.2"
 edition = "2024"
 description = "MD Reader - 杞婚噺渚挎惡鐨?Windows Markdown 闃呰鍣紙Rust + WebView2 鐗堬級"
 

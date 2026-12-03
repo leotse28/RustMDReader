@@ -276,3 +276,13 @@ Rust 版（rfd/Win32 原生格式）：`Markdown Text (*.md;*.markdown;*.mdown;*
 - **自检**：新增 katexDedupTag（`\tag{15}\tag{15}` 解析结果无 `.katex-error` 且正常渲染）。
 - **验证**：等价公式文档 6 个块级公式全部 KaTeX 渲染、零 katex-error，重复 tag 公式各保留 1 个编号（15/17 右对齐）；截图确认；自检 ×3 全绿。
 - 版本 1.9.0 → 1.9.1（修订位：缺陷修复）。
+
+## 31. 原始 HTML 表格/块内行内公式不渲染修复（v1.9.2，用户反馈）
+
+用户截图：MinerU/docvortex 转换产物的 HTML 表格（含 rowspan 的常数表）单元格里 `$g_{n}$`、`$m \cdot s^{-1}$` 等原样显示；`<div class="docvortex-algorithm">` 块内的 `$M$ 46 to ...` 同样不渲染。
+
+- **根因**：Markdown 段落/管道表格走 renderInline（含行内公式处理），但原始 HTML 块（行首 `<tag` 起、空行止）只经 sanitizeHtml 直通，文本节点里的 `$...$` 无人处理。
+- **修复（markdown.js）**：行内公式正则提为共享常量 INLINE_MATH_RE（renderInline 与新增 renderMathInDom 共用，含货币串守卫与纯数字豁免）；sanitizeHtml 清洗完成后对 DOM 文本节点补渲染——跳过 code/pre/script/style/textarea，逐文本节点按正则切分，公式片段替换为渲染后的 `.math-inline` 节点，其余文本保持原样。
+- **自检**：新增 katexHtmlBlock（`<table><td>$g_{n}$</td>...` 解析结果含 katex 且无字面 `$g_{n}$`）。
+- **验证**：等价 HTML 表格（18 单元格，13 个含公式）+ docvortex-algorithm div（7 处行内公式）实测——全部渲染、零字面 `$...$` 残留；截图确认；自检 ×3 全绿。
+- 版本 1.9.1 → 1.9.2（修订位：缺陷修复）。

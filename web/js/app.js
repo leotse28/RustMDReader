@@ -2963,6 +2963,9 @@
       // 重复 \tag（PDF/Word 转换产物）必须清洗后正常渲染，不得出现红色错误文本
       const dedupHtml = MDRender.parse("$$\n\\gamma=\\rho g\\tag{15}\\tag{15}\n$$");
       results.katexDedupTag = dedupHtml.indexOf("katex-error") === -1 && dedupHtml.indexOf("katex") !== -1;
+      // 原始 HTML 块（转换产物的 HTML 表格/div）内的行内公式也要渲染
+      const htmlMath = MDRender.parse('<table><tr><td>$g_{n}$</td><td>$m \\cdot s^{-1}$</td></tr></table>');
+      results.katexHtmlBlock = htmlMath.indexOf("katex") !== -1 && htmlMath.indexOf("$g_{n}$") === -1;
 
 
       // perf smoke: 200KB doc renders in < 2s

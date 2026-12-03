@@ -66,7 +66,51 @@
       }
     };
     walk(container);
+    // 原始 HTML 块（MinerU/docvortex 转换产物：HTML 表格、div 等）内的
+    // $...$ 不经过 renderInline，在清洗后的 DOM 文本节点上补渲染。
+    renderMathInDom(container, doc);
     return container.innerHTML;
+  }
+
+  // 行内公式正则（renderInline 与原始 HTML 块共用）：开 $ 前不能是单词字符
+  // 或 $；内容首尾非空白；闭 $ 后不能是单词字符或 $；纯数字保持字面。
+  const INLINE_MATH_RE = /(?<![\w$])\$(\S(?:[^$\n]*?\S)?)\$(?![\w$])/g;
+
+  function renderMathInDom(root, doc) {
+    if (typeof katex === "undefined" && typeof miniTeX !== "function") return;
+    const walker = doc.createTreeWalker(root, 4 /* SHOW_TEXT */, null);
+    const targets = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || node.nodeValue.indexOf("$") === -1) continue;
+      const p = node.parentNode;
+      if (!p) continue;
+      const tag = p.nodeName.toLowerCase();
+      if (tag === "code" || tag === "pre" || tag === "script" || tag === "style" || tag === "textarea") continue;
+      targets.push(node);
+    }
+    for (const tn of targets) {
+      const text = tn.nodeValue;
+      INLINE_MATH_RE.lastIndex = 0;
+      if (!INLINE_MATH_RE.test(text)) continue;
+      INLINE_MATH_RE.lastIndex = 0;
+      const frag = doc.createDocumentFragment();
+      let last = 0, m;
+      while ((m = INLINE_MATH_RE.exec(text))) {
+        if (m.index > last) frag.appendChild(doc.createTextNode(text.slice(last, m.index)));
+        const tex = m[1];
+        if (/^\d+(?:[.,]\d+)?$/.test(tex)) {
+          frag.appendChild(doc.createTextNode(m[0]));
+        } else {
+          const holder = doc.createElement("span");
+          holder.innerHTML = renderMath(tex, false);
+          while (holder.firstChild) frag.appendChild(holder.firstChild);
+        }
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) frag.appendChild(doc.createTextNode(text.slice(last)));
+      tn.parentNode.replaceChild(frag, tn);
+    }
   }
 
   // ---- Math rendering --------------------------------------------------
@@ -327,7 +371,7 @@
     //    (CJK / fullwidth punctuation are fine); content must not start or
     //    end with whitespace; closing $ must not be followed by a word char
     //    or another $; pure-number content stays literal.
-    text = text.replace(/(?<![\w$])\$(\S(?:[^$\n]*?\S)?)\$(?![\w$])/g,
+    text = text.replace(INLINE_MATH_RE,
       (m, tex) => {
         if (/^\d+(?:[.,]\d+)?$/.test(tex)) return m;
         return stash(renderMath(tex, false));
