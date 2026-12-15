@@ -1,7 +1,7 @@
 //! Python <-> JS 桥接：与 Python 版 Api 逐方法对齐（RPC 面 20 个公开方法）。
 
 use crate::config::{self, Cfg, APP_NAME, APP_VERSION};
-use crate::fsops::{is_text_file, list_folder, norm_path, read_asset, save_file};
+use crate::fsops::{file_exists, find_files, is_text_file, list_folder, norm_path, read_asset, read_image_abs, save_file, write_asset};
 use crate::print;
 use serde_json::{json, Value};
 use std::fs;
@@ -95,6 +95,17 @@ impl Api {
             "read_asset" => Ok(read_asset(&arg_str(args, 0), &arg_str(args, 1))
                 .map(Value::String)
                 .unwrap_or(Value::Null)),
+            "read_image_abs" => Ok(read_image_abs(&arg_str(args, 0))
+                .map(Value::String)
+                .unwrap_or(Value::Null)),
+            "write_asset" => write_asset(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2))
+                .map(Value::String),
+            "file_exists" => Ok(Value::Bool(file_exists(&arg_str(args, 0), &arg_str(args, 1)))),
+            "find_files" => Ok(json!(find_files(
+                &arg_str(args, 0),
+                &arg_str(args, 1),
+                args.get(2).and_then(|v| v.as_u64()).unwrap_or(3) as u32
+            ))),
             "save_file" => self.save_file_rpc(&arg_str(args, 0), &arg_str(args, 1)),
     "read_sidecar" => Ok(self.read_sidecar(&arg_str(args, 0))),
     "write_sidecar" => self.write_sidecar(&arg_str(args, 0), &arg_str(args, 1)),

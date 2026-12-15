@@ -2,7 +2,7 @@
 
 use crate::config::{default_config, load_config, save_config};
 use crate::encoding::decode_text;
-use crate::fsops::{is_text_file, list_folder, norm_path, read_asset, save_file};
+use crate::fsops::{file_exists, find_files, is_text_file, list_folder, norm_path, read_asset, read_image_abs, save_file, write_asset};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -173,6 +173,62 @@ fn read_asset_data_url() {
     fs::create_dir_all(&sub).unwrap();
     fs::write(sub.join("a.png"), "x").unwrap();
     assert!(read_asset(dir.to_str().unwrap(), "sub%20dir/a.png").is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_image_abs_data_url() {
+    let dir = temp_dir("imgabs");
+    let pic = dir.join("pic.png");
+    fs::write(&pic, [0x89, 0x50, 0x4E, 0x47]).unwrap();
+    fs::write(dir.join("evil.exe"), "MZ").unwrap();
+    let url = read_image_abs(pic.to_str().unwrap()).unwrap();
+    assert!(url.starts_with("data:image/png;base64,"));
+    assert!(read_image_abs(dir.join("evil.exe").to_str().unwrap()).is_none());
+    assert!(read_image_abs(dir.join("missing.png").to_str().unwrap()).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_asset_round_trip() {
+    let dir = temp_dir("assetwrite");
+    let url = "data:image/png;base64,iVBORw0KGgo=";
+    let name = write_asset(dir.to_str().unwrap(), "figure", url).unwrap();
+    assert_eq!(name, "figure.png");
+    assert!(dir.join("figure.png").exists());
+    // 重名自动加后缀
+    let name2 = write_asset(dir.to_str().unwrap(), "figure", url).unwrap();
+    assert_eq!(name2, "figure-1.png");
+    // 读回一致
+    let back = read_image_abs(dir.join("figure.png").to_str().unwrap()).unwrap();
+    assert_eq!(back, url);
+    // SVG 扩展名映射（不是 svg+xml）
+    let svg = write_asset(dir.to_str().unwrap(), "vec", "data:image/svg+xml;base64,PHN2Zy8+").unwrap();
+    assert_eq!(svg, "vec.svg");
+    // 非法输入
+    assert!(write_asset(dir.to_str().unwrap(), "x", "data:text/plain;base64,aGk=").is_err());
+    assert!(write_asset(dir.to_str().unwrap(), "x", "not-a-data-url").is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_exists_and_find_files() {
+    let dir = temp_dir("findfiles");
+    fs::write(dir.join("pic.png"), "x").unwrap();
+    let sub = dir.join("sub").join("deep");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("PIC.PNG"), "y").unwrap();
+    fs::write(dir.join("other.txt"), "z").unwrap();
+
+    assert!(file_exists(dir.to_str().unwrap(), "pic.png"));
+    assert!(!file_exists(dir.to_str().unwrap(), "missing.png"));
+    // 大小写不敏感、递归查找
+    let hits = find_files(dir.to_str().unwrap(), "pic.png", 3);
+    assert_eq!(hits.len(), 2);
+    // 深度限制：deep 在深度 2，限制 1 只找到顶层
+    let shallow = find_files(dir.to_str().unwrap(), "pic.png", 1);
+    assert_eq!(shallow.len(), 1);
+    assert!(find_files(dir.to_str().unwrap(), "nope.png", 3).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
 

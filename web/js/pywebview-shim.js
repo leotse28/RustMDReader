@@ -14,7 +14,7 @@
     "take_startup_file", "take_dropped",
     "pick_file", "pick_folder", "pick_image",
     "open_path", "reload_doc", "list_folder", "list_subfolder",
-    "read_asset", "save_file", "save_file_as",
+    "read_asset", "read_image_abs", "write_asset", "file_exists", "find_files", "save_file", "save_file_as",
     "read_sidecar", "write_sidecar", "remove_sidecar",
     "print_to_pdf", "export_docx", "quit_app", "open_external", "show_in_explorer",
     "handle_drop", "report_selftest"

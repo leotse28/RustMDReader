@@ -118,7 +118,19 @@
   // (app/web/vendor/katex/, loaded by index.html); otherwise a built-in
   // minimal TeX subset renderer covering common formulas. Both are fully
   // offline; every text node is escaped before insertion.
-  function renderMath(tex, displayMode) {
+  // 大文档懒渲染：公式先输出占位（TeX 源码 + data-tex），进入视口附近再由
+  // app.js 的 IntersectionObserver 调 renderMathInner 渲染——KaTeX 输出约占
+  // 大文档 HTML 的 80%，一次性渲染上千公式会拖慢打开数秒。
+  let lazyMathMode = false;
+
+  function mathPlaceholder(tex, displayMode) {
+    const attr = esc(tex);
+    return displayMode
+      ? '<div class="math-block math-pending" data-tex="' + attr + '">' + attr + "</div>"
+      : '<span class="math-inline math-pending" data-tex="' + attr + '">' + attr + "</span>";
+  }
+
+  function renderMathInner(tex, displayMode) {
     let html = null;
     if (typeof katex !== "undefined" && katex && typeof katex.renderToString === "function") {
       html = tryKatex(tex, displayMode);
@@ -133,6 +145,12 @@
       try { html = miniTeX(tex); }
       catch (e) { html = "<code>" + esc(tex) + "</code>"; }
     }
+    return html;
+  }
+
+  function renderMath(tex, displayMode) {
+    if (lazyMathMode) return mathPlaceholder(tex, displayMode);
+    const html = renderMathInner(tex, displayMode);
     return displayMode
       ? '<div class="math-block">' + html + "</div>"
       : '<span class="math-inline">' + html + "</span>";
@@ -436,12 +454,16 @@
   // ---- Block parsing --------------------------------------------------
   function parse(md, opts) {
     opts = opts || {};
+    lazyMathMode = !!opts.lazyMath;
     const lines = md.replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n");
     let i = 0;
 
     // collect reference link definitions
-    const refs = {};
+    // 分段渲染时由 buildSegments 全局收集后经 opts.refs 传入（段内定义仍剥离，
+    // 但不再重复登记）；opts.lineOffset 把段内行号映射回全文行号（data-src-line）。
+    const refs = opts.refs || {};
     const refRe = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)(?:\s+["']([^"']*)["'])?\s*$/;
+    const lineOffset = opts.lineOffset || 0;
     const kept = [];
     const keptIdx = [];
     let srcLine = 0;
@@ -450,10 +472,10 @@
       // footnote definitions "[^id]: ..." must NOT be treated as link refs
       const isFootnoteDef = /^\s{0,3}\[\^[^\]]+\]:/.test(line);
       if (m && !isFootnoteDef) {
-        refs[m[1].toLowerCase()] = { href: m[2], title: m[3] || "" };
+        if (!opts.refs) refs[m[1].toLowerCase()] = { href: m[2], title: m[3] || "" };
       } else {
         kept.push(line);
-        keptIdx.push(srcLine);
+        keptIdx.push(srcLine + lineOffset);
       }
       srcLine++;
     }
@@ -683,7 +705,9 @@
     // 嵌套内容若复用顶层 parse 会得到从 0 重编的伪 srcMap，data-src-line 指向条目内部
     // 行而非文档真实行——追踪模式点击内层会错误定位到文档头部，保存即破坏正文。
     // 禁用后 closest("[data-src-line]") 上溯到最外层真实锚点块，编辑整块（行为与顶层一致）。
-    return parseBlocks(resolved, opts.noAnchors ? null : keptIdx);
+    const out = parseBlocks(resolved, opts.noAnchors ? null : keptIdx);
+    lazyMathMode = false;
+    return out;
   }
 
   const LIST_RE = /^\s{0,3}([-*+]|\d{1,9}[.)])\s+/;
@@ -1066,5 +1090,57 @@
 
   function setAssetResolver(fn) { assetResolver = fn; }
 
-  global.MDRender = { parse, setAssetResolver, esc, sanitizeHtml, _highlight: highlight, enhanceMermaid, rerenderMermaid, setMermaidSvgZoom };
+  // ---- 大文档分段索引（滑动窗口渲染用） ------------------------------
+  // 按行扫描，在「空行且不在 ``` 围栏 / $$ 数学块内」处切段：目标 128KB 或
+  // 1500 行（先到为准），找不到安全切分点允许放大到 1MB。HTML 块以空行结束，
+  // 故空行天然安全。同时收集标题索引（TOC 用）与链接引用定义（各段解析共用）。
+  function buildSegments(md) {
+    const SEG_TARGET = 128 * 1024;
+    const SEG_MAX = 1024 * 1024;
+    const SEG_LINES = 1500;
+    const lines = String(md).replace(/\r\n?/g, "\n").split("\n");
+    const segments = [];
+    const headings = [];
+    const refs = {};
+    const refRe = /^\s{0,3}\[([^\]]+)\]:\s*(\S+)(?:\s+["']([^"']*)["'])?\s*$/;
+    let fence = null; // "```" / "~~~" / "$$"
+    let start = 0, bytes = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      bytes += line.length + 1;
+      const t = line.trim();
+      if (fence === "$$") {
+        if (t.endsWith("$$")) fence = null;
+      } else if (fence) {
+        if (t.startsWith(fence)) fence = null;
+      } else {
+        if (t.startsWith("```")) fence = "```";
+        else if (t.startsWith("~~~")) fence = "~~~";
+        else if (t.startsWith("$$")) {
+          if (!(t.length > 4 && t.endsWith("$$"))) fence = "$$";
+        } else {
+          const hm = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+          if (hm) headings.push({ level: hm[1].length, text: hm[2].trim(), line: i });
+          const rm = line.match(refRe);
+          if (rm && !/^\s{0,3}\[\^[^\]]+\]:/.test(line)) {
+            refs[rm[1].toLowerCase()] = { href: rm[2], title: rm[3] || "" };
+          }
+        }
+      }
+      const isBlank = /^\s*$/.test(line);
+      if (isBlank && !fence && (bytes >= SEG_TARGET || i - start + 1 >= SEG_LINES)) {
+        segments.push({ startLine: start, endLine: i, lines: i - start + 1, bytes });
+        start = i + 1; bytes = 0;
+      } else if (bytes >= SEG_MAX && !fence) {
+        segments.push({ startLine: start, endLine: i, lines: i - start + 1, bytes });
+        start = i + 1; bytes = 0;
+      }
+    }
+    if (start < lines.length) {
+      segments.push({ startLine: start, endLine: lines.length - 1, lines: lines.length - start, bytes });
+    }
+    return { segments, headings, refs, lines, totalLines: lines.length };
+  }
+
+  global.MDRender = { parse, setAssetResolver, esc, sanitizeHtml, _highlight: highlight, enhanceMermaid, rerenderMermaid, setMermaidSvgZoom, renderMathInner, buildSegments };
 })(window);

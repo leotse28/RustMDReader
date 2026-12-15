@@ -40,6 +40,9 @@
     { id: "edit.revise",     label: "修订模式",        def: "Ctrl+Shift+R",   run: () => toggleRevising() },
     { id: "edit.find",       label: "查找",            def: "Ctrl+F",         run: () => openFind(state.find.replaceVisible) },
     { id: "edit.replace",    label: "替换",            def: "Ctrl+H",         run: () => openReplace() },
+    { id: "edit.embedImages", label: "嵌入图片",       def: "",               run: () => embedImages() },
+    { id: "edit.extractImages", label: "提取图片",     def: "",               run: () => extractImages() },
+    { id: "edit.repairImages", label: "修复图片路径",   def: "",               run: () => repairImagesManual() },
     { id: "view.sidebar",    label: "切换侧栏",        def: "Ctrl+B",         run: () => toggleSidebar() },
     { id: "view.toc",        label: "文档大纲",        def: "Ctrl+T",         run: () => { toggleSidebar(true); switchTab("toc"); } },
     { id: "view.theme",      label: "切换主题",        def: "Ctrl+D",         run: () => toggleTheme() },
@@ -63,6 +66,26 @@
     el.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove("show"), 1900);
+  }
+
+  /* ---------------- confirm dialog ---------------- */
+  function confirmDialog(title, msg, okLabel) {
+    return new Promise((resolve) => {
+      const modal = $("confirmModal");
+      if (!modal) { resolve(window.confirm(msg || title || "")); return; }
+      $("confirmTitle").textContent = title || "确认";
+      $("confirmMsg").textContent = msg || "";
+      $("confirmOk").textContent = okLabel || "确定";
+      modal.hidden = false;
+      const done = (v) => {
+        modal.hidden = true;
+        $("confirmOk").onclick = null;
+        $("confirmCancel").onclick = null;
+        resolve(v);
+      };
+      $("confirmOk").onclick = () => done(true);
+      $("confirmCancel").onclick = () => done(false);
+    });
   }
 
   /* ---------------- config ---------------- */
@@ -104,6 +127,7 @@
       label.textContent = Math.round(state.zoom * 100) + "%";
       label.title = "点击恢复 100%";
     }
+    refreshSegmentHeights(); // 分段模式：未加载段占位高度随字号缩放校准
     positionRevMargin(); // 字号/宽度变化影响锚点块位置
   }
   function setZoom(z) {
@@ -117,34 +141,70 @@
   // CRLF 文档的行尾 \r 会污染块提取与锚点比对（保存时随之落盘为 LF）。
   // 同时剥离文件末尾的 ```mdr-rev 嵌入数据块（修订/批注），装入 doc._rev。
   const MDR_REV_FENCE_RE = /(?:^|\n)```mdr-rev[ \t]*\n([\s\S]*?)\n```[ \t]*\n?$/;
+  // 嵌入媒体块（图片原图）：文末单行 HTML 注释，载入剥离进 doc._media，
+  // 保存时追加。注释形式对旧版/第三方不可见，避免巨量 base64 被当代码块渲染。
+  const MDR_MEDIA_RE = /(?:^|\n)<!--\s*mdr-media:\s*([\s\S]*?)\s*-->\s*$/;
   function normalizeDoc(doc) {
     if (doc && typeof doc.content === "string") {
       let c = doc.content.replace(/\r\n?/g, "\n");
+      const prevRev = doc._rev;
+      const prevMedia = doc._media;
       doc._rev = null;
-      const m = c.match(MDR_REV_FENCE_RE);
-      if (m) {
-        try {
-          const data = JSON.parse(m[1]);
-          if (data && typeof data === "object" && (Array.isArray(data.revisions) || Array.isArray(data.comments))) {
-            doc._rev = {
-              revisions: Array.isArray(data.revisions) ? data.revisions : [],
-              comments: Array.isArray(data.comments) ? data.comments : []
-            };
-            c = c.slice(0, m.index);
-          }
-        } catch (e) { doc._rev = null; }
+      doc._media = null;
+      for (let pass = 0; pass < 2; pass++) {
+        const m = c.match(MDR_REV_FENCE_RE);
+        if (m) {
+          try {
+            const data = JSON.parse(m[1]);
+            if (data && typeof data === "object" && (Array.isArray(data.revisions) || Array.isArray(data.comments))) {
+              doc._rev = {
+                revisions: Array.isArray(data.revisions) ? data.revisions : [],
+                comments: Array.isArray(data.comments) ? data.comments : []
+              };
+              c = c.slice(0, m.index);
+            }
+          } catch (e) { doc._rev = null; }
+        }
+        const mm = c.match(MDR_MEDIA_RE);
+        if (mm) {
+          try {
+            const data = JSON.parse(mm[1]);
+            if (data && Array.isArray(data.items)) {
+              const map = {};
+              for (const it of data.items) {
+                if (it && typeof it.id === "string" && typeof it.mime === "string" && typeof it.data === "string") {
+                  map[it.id] = { mime: it.mime, data: it.data };
+                }
+              }
+              doc._media = map;
+              c = c.slice(0, mm.index);
+            }
+          } catch (e) { doc._media = null; }
+        }
       }
+      // 幂等：内容里已无对应块时保留上次解析结果（同一对象重复 normalize 不清空）
+      if (!doc._rev && prevRev) doc._rev = prevRev;
+      if (!doc._media && prevMedia) doc._media = prevMedia;
       doc.content = c;
     }
     return doc;
   }
 
-  // 保存统一出口：tab.rev 有数据时在文末追加 ```mdr-rev 嵌入块，无数据保持干净
+  // 保存统一出口：tab.rev 有数据时在文末追加 ```mdr-rev 嵌入块，无数据保持干净；
+  // doc._media 有数据时先追加 <!-- mdr-media: {...} -->（rev 块保持在最后）。
   function serializeDoc(tab) {
     const hasData = tab.rev && ((tab.rev.revisions && tab.rev.revisions.length) || (tab.rev.comments && tab.rev.comments.length));
+    const media = tab.doc && tab.doc._media;
+    const mediaIds = media ? Object.keys(media) : [];
     const base = String(tab.doc.content || "").replace(/\n*$/, "\n");
-    if (!hasData) return base;
-    return base + "```mdr-rev\n" + JSON.stringify({ version: 1, revisions: tab.rev.revisions, comments: tab.rev.comments }) + "\n```\n";
+    let out = base;
+    if (mediaIds.length) {
+      const items = mediaIds.map((id) => ({ id, mime: media[id].mime, data: media[id].data }));
+      // 与正文间留一空行：剥离时只吃掉块前的一个换行，正文末尾换行保持不变（往返幂等）
+      out += "\n<!-- mdr-media: " + JSON.stringify({ version: 1, items }) + " -->\n";
+    }
+    if (!hasData) return out;
+    return out + "```mdr-rev\n" + JSON.stringify({ version: 1, revisions: tab.rev.revisions, comments: tab.rev.comments }) + "\n```\n";
   }
 
   function renderDoc(doc) { openInTab(doc); }
@@ -155,14 +215,23 @@
     $("docTitle").title = doc.path || "";
 
     const revTab = state.tabs.find((t) => t.doc === doc);
+    // 大文档（>300KB）：分段滑动窗口渲染（段索引 + 视口 ±2 屏常驻，内存有界）
+    const isLarge = (doc.content || "").length > 300000;
+    if (isLarge) { segmentedRender(doc, opts); return; }
+    segState = null;
     const html = MDRender.parse(doc.content || "", { revMap: buildRevMap(revTab) });
     const content = $("content");
+    if (lazyMathIO) { lazyMathIO.disconnect(); lazyMathIO = null; }
     content.className = "markdown-body";
     content.innerHTML = html;
+    setupLazyMath(content);
 
     resolveImages(content, doc.dir);
     // 图片异步加载会改变布局 → 重算批注栏卡片位置（capture 捕获所有 img load）
-    content.addEventListener("load", () => positionRevMargin(), true);
+    if (!content.dataset.loadBound) {
+      content.dataset.loadBound = "1";
+      content.addEventListener("load", () => positionRevMargin(), true);
+    }
     buildToc(content);
     updateMeta(doc);
     if (MDRender.enhanceMermaid) MDRender.enhanceMermaid(content);
@@ -180,6 +249,266 @@
     bindImageLightbox(content);
     applyRevHosts();
     renderRevMargin();
+  }
+
+  /* ---------------- 大文档分段滑动窗口 ---------------- */
+  // >300KB 文档按段（~128KB/1500 行）渲染：段容器常驻（未加载段为等高占位），
+  // 只保留视口上下各 2 屏的段内容，其余段清空 → 内存有界。查找/打印/导出前
+  // 全量展开，完成后恢复窗口。LaTeX 不降级：段在视口外即预加载，公式由
+  // IntersectionObserver（rootMargin 2000px）在进入可见区前渲染完成。
+  const SEG_EST_LINE = 28;   // 未测量段的行高估算（px/行，随实测校准）
+  const SEG_CACHE_MAX = 24;  // 段 HTML LRU 上限
+  const SEG_WINDOW = 2;      // 视口上下各保留的屏数
+  let segState = null;
+
+  function segmentedRender(doc, opts) {
+    const content = $("content");
+    const reader = $("reader");
+    const idx = MDRender.buildSegments(doc.content || "");
+    const revTab = state.tabs.find((t) => t.doc === doc);
+    const st = {
+      doc, idx, revMap: buildRevMap(revTab), zoom: state.zoom,
+      wrappers: [], loaded: new Set(), heights: new Array(idx.segments.length).fill(0),
+      cache: new Map(), avgLine: SEG_EST_LINE, timer: null,
+    };
+    segState = st;
+    if (lazyMathIO) { lazyMathIO.disconnect(); lazyMathIO = null; }
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < idx.segments.length; i++) {
+      const w = document.createElement("div");
+      w.className = "seg seg-ph";
+      w.dataset.seg = i;
+      st.heights[i] = Math.max(24, Math.round(idx.segments[i].lines * SEG_EST_LINE));
+      w.style.height = st.heights[i] + "px";
+      frag.appendChild(w);
+      st.wrappers.push(w);
+    }
+    content.className = "markdown-body doc-large doc-segmented";
+    content.innerHTML = "";
+    content.appendChild(frag);
+    if (!content.dataset.loadBound) {
+      content.dataset.loadBound = "1";
+      content.addEventListener("load", () => positionRevMargin(), true);
+    }
+    reader.scrollTop = opts && opts.resetScroll === false ? (opts.scroll || 0) : 0;
+    updateSegmentWindow(true);
+    buildTocFromIndex(idx.headings);
+    updateMeta(doc);
+    if (state.find.visible && state.find.q && $("findInput").value) {
+      doFind($("findInput").value.trim());
+    }
+    updateProgress();
+    applyRevHosts();
+    renderRevMargin();
+  }
+
+  function segmentSrc(st, i) {
+    const seg = st.idx.segments[i];
+    return st.idx.lines.slice(seg.startLine, seg.endLine + 1).join("\n");
+  }
+
+  function loadSegment(i) {
+    const st = segState;
+    if (!st || st.loaded.has(i)) return;
+    const seg = st.idx.segments[i];
+    const w = st.wrappers[i];
+    if (!w) return;
+    let html = st.cache.get(i);
+    if (html == null) {
+      html = MDRender.parse(segmentSrc(st, i), {
+        refs: st.idx.refs, lineOffset: seg.startLine, lazyMath: true, revMap: st.revMap,
+      });
+      st.cache.set(i, html);
+      if (st.cache.size > SEG_CACHE_MAX) st.cache.delete(st.cache.keys().next().value);
+    }
+    // 段在视口上方时，高度由估算变实测会顶动下方内容 → 补偿 scrollTop
+    const reader = $("reader");
+    const rect = w.getBoundingClientRect();
+    const above = rect.bottom <= reader.getBoundingClientRect().top;
+    const hBefore = st.heights[i];
+    w.classList.remove("seg-ph");
+    w.style.height = "";
+    w.innerHTML = html;
+    st.loaded.add(i);
+    const hAfter = w.offsetHeight;
+    st.heights[i] = hAfter;
+    if (above && hAfter !== hBefore) reader.scrollTop += hAfter - hBefore;
+    // 段内交互绑定（与整篇渲染同一套）
+    resolveImages(w, st.doc.dir);
+    if (MDRender.enhanceMermaid) MDRender.enhanceMermaid(w);
+    bindMermaidControls(w);
+    applyMermaidZoom(w);
+    makeCodeCopyable(w);
+    bindContentLinks(w);
+    bindImageLightbox(w);
+    setupLazyMath(w);
+    applyRevHosts();
+  }
+
+  function evictSegment(i) {
+    const st = segState;
+    if (!st || !st.loaded.has(i)) return;
+    const w = st.wrappers[i];
+    const h = w.offsetHeight;
+    if (h > 0) {
+      st.heights[i] = h;
+      const seg = st.idx.segments[i];
+      if (seg.lines > 0) st.avgLine = st.avgLine * 0.85 + (h / seg.lines) * 0.15;
+    }
+    w.innerHTML = "";
+    w.classList.add("seg-ph");
+    w.style.height = st.heights[i] + "px";
+    st.loaded.delete(i);
+  }
+
+  function updateSegmentWindow(force) {
+    const st = segState;
+    if (!st || st.hold) return; // 全量展开（打印/导出）期间禁止卸载
+    const reader = $("reader");
+    const top = reader.scrollTop, vh = reader.clientHeight || 800;
+    const lo = top - vh * SEG_WINDOW, hi = top + vh * (1 + SEG_WINDOW);
+    let y = 0, a = -1, b = -1;
+    for (let i = 0; i < st.wrappers.length; i++) {
+      const h = st.heights[i] || 1;
+      if (y + h > lo && y < hi) { if (a < 0) a = i; b = i; }
+      y += h;
+      if (y >= hi && a >= 0) break;
+    }
+    if (a < 0) { a = 0; b = 0; }
+    for (let i = a; i <= b; i++) if (!st.loaded.has(i)) loadSegment(i);
+    for (const i of Array.from(st.loaded)) {
+      if (i < a - 1 || i > b + 1) evictSegment(i);
+    }
+  }
+
+  // 滚动停稳 120ms 后更新窗口（快速滚动期间只显示占位，不追着加载）
+  function scheduleSegmentWindow() {
+    const st = segState;
+    if (!st) return;
+    clearTimeout(st.timer);
+    st.timer = setTimeout(() => { st.timer = null; updateSegmentWindow(false); }, 120);
+  }
+
+  function segmentForLine(line) {
+    const st = segState;
+    if (!st) return -1;
+    const segs = st.idx.segments;
+    let lo = 0, hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (line < segs[mid].startLine) hi = mid - 1;
+      else if (line > segs[mid].endLine) lo = mid + 1;
+      else return mid;
+    }
+    return Math.max(0, Math.min(segs.length - 1, lo));
+  }
+
+  // 标题文本去内联标记（TOC 用）
+  function tocText(s) {
+    return String(s)
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/_([^_]+)_/g, "$1")
+      .replace(/~~([^~]+)~~/g, "$1")
+      .replace(/==([^=]+)==/g, "$1")
+      .replace(/\$([^$]+)\$/g, "$1")
+      .replace(/<[^>]+>/g, "")
+      .trim();
+  }
+
+  function buildTocFromIndex(headings) {
+    const list = $("tocList");
+    if (!headings.length) {
+      list.innerHTML = '<div class="empty-hint">本文档暂无标题</div>';
+      return;
+    }
+    list.innerHTML = "";
+    headings.forEach((h) => {
+      const item = document.createElement("div");
+      item.className = "toc-item";
+      item.dataset.level = h.level;
+      item.dataset.line = h.line;
+      item.textContent = tocText(h.text);
+      item.title = item.textContent;
+      item.addEventListener("click", () => {
+        jumpToLine(h.line);
+        document.querySelectorAll(".toc-item.active").forEach((x) => x.classList.remove("active"));
+        item.classList.add("active");
+      });
+      list.appendChild(item);
+    });
+  }
+
+  // 打印/导出前全量展开（分段模式下 DOM 需完整）。hold 保持到调用方操作完成，
+  // 由调用方在 finally 里 hold=false + updateSegmentWindow(true) 恢复窗口。
+  async function loadAllSegments() {
+    const st = segState;
+    if (!st) return;
+    st.hold = true; // 展开期间及导出/打印期间禁止窗口更新卸载
+    const n = st.wrappers.length;
+    for (let i = 0; i < n; i++) {
+      if (!st.loaded.has(i)) loadSegment(i);
+      if (i % 16 === 0) {
+        toast(`正在展开全文… ${Math.round((i / n) * 100)}%`);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    renderAllPendingMath();
+  }
+
+  // 字号缩放后未加载段的占位高度按比例校准（已加载段由浏览器重排）
+  function refreshSegmentHeights() {
+    const st = segState;
+    if (!st) return;
+    const ratio = state.zoom / (st.zoom || 1);
+    if (!isFinite(ratio) || ratio <= 0 || ratio === 1) return;
+    st.zoom = state.zoom;
+    for (let i = 0; i < st.wrappers.length; i++) {
+      if (st.loaded.has(i)) continue;
+      st.heights[i] = Math.max(24, Math.round(st.heights[i] * ratio));
+      st.wrappers[i].style.height = st.heights[i] + "px";
+    }
+  }
+
+  /* ---------------- 大文档懒渲染公式 ---------------- */
+  // 占位元素（.math-pending，data-tex 携带源码）进入视口前 2000px 时渲染；
+  // 查找/打印/导出前统一全量渲染，保证与屏幕一致。
+  let lazyMathIO = null;
+  function renderPendingMath(el) {
+    if (!el || !el.classList || !el.classList.contains("math-pending")) return;
+    const tex = el.getAttribute("data-tex") || "";
+    const display = el.classList.contains("math-block");
+    el.innerHTML = MDRender.renderMathInner(tex, display);
+    el.removeAttribute("data-tex");
+    el.classList.remove("math-pending");
+  }
+  function setupLazyMath(root) {
+    const pending = root.querySelectorAll(".math-pending");
+    if (!pending.length) return;
+    if (typeof IntersectionObserver === "undefined") {
+      pending.forEach(renderPendingMath);
+      return;
+    }
+    // 复用同一个观察器：分段渲染按段增量调用，不能断开其他段的待渲染公式
+    if (!lazyMathIO) {
+      lazyMathIO = new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          lazyMathIO.unobserve(e.target);
+          renderPendingMath(e.target);
+        }
+      }, { root: $("reader"), rootMargin: "2000px 0px" });
+    }
+    pending.forEach((el) => lazyMathIO.observe(el));
+  }
+  function renderAllPendingMath() {
+    const pending = $("content").querySelectorAll(".math-pending");
+    pending.forEach(renderPendingMath);
   }
 
   /* ---------------- tabs ---------------- */
@@ -209,14 +538,18 @@
     if (old && old.id !== id) old.scroll = $("reader").scrollTop;
     const tab = state.tabs.find((t) => t.id === id);
     if (!tab) return;
-      if (newDoc) tab.doc = normalizeDoc(newDoc);
+      if (newDoc) tab.doc = newDoc; // openInTab 已 normalize；重复 normalize 会清空 _media/_rev
       state.activeTabId = id;
     state.doc = tab.doc;
     if (tab.doc) {
       renderDocIntoPage(tab.doc, { resetScroll: false, scroll: tab.scroll });
       updateProgress();
+      repairMissingImages(tab.doc); // 移动过的文档：自动找回缺失图片（每文档一次）
       loadTabRev(tab).then(() => {
-        if (state.activeTabId === id && tab.doc) {
+        // 仅当确有修订/批注数据时才重渲染（大文档二次渲染代价高；无数据时
+        // 首渲染已完整，重渲染纯属浪费）
+        if (state.activeTabId === id && tab.doc && tab.rev &&
+            (tab.rev.revisions.length || tab.rev.comments.length)) {
           renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
         }
       });
@@ -346,6 +679,7 @@
 
   function showWelcome() {
     const content = $("content");
+    segState = null;
     content.className = "markdown-body";
     content.innerHTML = WELCOME_HTML;
     $("docTitle").textContent = "未打开文档";
@@ -390,6 +724,11 @@
 
   function exitEditMode() {
     state.editMode = false;
+    // 先清空 textarea 再隐藏：隐藏一个持有全文（数 MB）的 textarea 会触发
+    // 浏览器内部排版/绘制清理，3MB 文档实测 ~9s。内容已在 tab.doc 中，
+    // 重新进入编辑时 syncEditorFromTab 会恢复。
+    const ed = $("editor");
+    if (ed && ed.value.length > 200000) ed.value = "";
     if (editorWrap()) editorWrap().hidden = true;
     $("layout").classList.remove("editing");
     const btn = $("btnEdit");
@@ -586,6 +925,8 @@
   }
 
   function bindTracking() {
+    // 剪贴板图片直接嵌入（追踪编辑同样支持 Ctrl+V 粘贴截图）
+    bindImagePaste($("trackText"));
     // 会话内撤消：trackText 任何改动（键入/工具栏/程序化）先快照改动前内容
     $("trackText").addEventListener("input", () => {
       const s = state.trackSession;
@@ -1036,6 +1377,19 @@
     });
   }
   function jumpToLine(line) {
+    // 分段模式：目标段未加载时先加载，再按块定位（返回 true 供自检断言）
+    if (segState) {
+      const i = segmentForLine(line);
+      loadSegment(i);
+      const w = segState.wrappers[i];
+      const reader = $("reader");
+      const block = w.querySelector('[data-src-line="' + line + '"]') || w;
+      const r = block.getBoundingClientRect();
+      const rr = reader.getBoundingClientRect();
+      reader.scrollTop = Math.max(0, reader.scrollTop + (r.top - rr.top) - reader.clientHeight * 0.3);
+      updateSegmentWindow(true);
+      return true;
+    }
     const block = $("content").querySelector('[data-src-line="' + line + '"]');
     if (!block) { toast("原文已变化，锚点失效"); return; }
     block.scrollIntoView({ block: "center" });
@@ -1128,7 +1482,9 @@
     let bestW = baseW;
     const actual = Math.max(0, ed.scrollHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
     let bestErr = Math.abs(totalAt(baseW) - actual);
-    if (lines.length && bestErr > lh / 2) {
+    // 宽度校准要全量扫描最多 81 次；行数多时跳过（用基准宽度），否则大文档
+    // 进入编辑模式会卡死数十秒。校准只对常规文档有意义（±1 行偏差）。
+    if (lines.length && lines.length <= 3000 && bestErr > lh / 2) {
       for (let d = -80; d <= 80; d += 2) {
         const err = Math.abs(totalAt(baseW + d) - actual);
         if (err < bestErr) { bestErr = err; bestW = baseW + d; }
@@ -1146,6 +1502,19 @@
     if (!ed || !g) return;
     const lines = ed.value.split("\n");
     const n = lines.length;
+    // 超大文档（>2 万行）：逐行号块 DOM 与折行测量代价过高，隐藏行号栏
+    // （反向同步随之停用，编辑本身不受影响）
+    if (n > 20000) {
+      if (lastGutterLines !== n) {
+        g.innerHTML = "";
+        g.hidden = true;
+        gutterPrefix = [];
+        lastGutterLines = n;
+        lastGutterWidth = ed.clientWidth;
+      }
+      return;
+    }
+    g.hidden = false;
     const cw = ed.clientWidth;
     if (n !== lastGutterLines || cw !== lastGutterWidth) {
       const hs = measureLineHeights(ed, lines);
@@ -1304,6 +1673,8 @@
     });
     $("editor").addEventListener("input", updateEditorGutter);
     $("editor").addEventListener("input", schedulePreview);
+    // 剪贴板图片直接嵌入文档（截图/复制图片 → Ctrl+V）
+    bindImagePaste($("editor"));
     $("editor").addEventListener("scroll", () => {
       const g = $("editorGutter");
       if (g) g.scrollTop = $("editor").scrollTop;
@@ -1332,7 +1703,7 @@
     { id: "ol", label: "1.␍", title: "有序列表 1. 2. 3." },
     { sep: true },
     { id: "link", label: "链接", title: "链接 [文本](地址)" },
-    { id: "image", label: "图片", title: "插入图片（选择本地文件，同目录用相对路径）" },
+    { id: "image", label: "图片", title: "插入图片（原图嵌入文档，支持 Ctrl+V 粘贴截图）" },
     { id: "center", label: "居中", title: "居中块 :::center … :::" },
     { sep: true },
     { id: "table", label: "表格", title: "插入表格模板" },
@@ -1426,27 +1797,325 @@
     ta.setSelectionRange(urlStart, urlStart + 8);
   }
 
-  // 插入图片：桥接 pick_image 选文件；文档目录内转相对路径（正斜杠，Markdown 兼容）
+  // 嵌入图片：选图/粘贴 → 读字节 → 内容哈希 id → 入 doc._media → 插入短引用
+  // mdr-media://id（原图存文末媒体块，像 Word 一样文档自带图片）。
+  function mediaHash(b64) {
+    let h1 = 0x811c9dc5, h2 = 0x01000193;
+    for (let i = 0; i < b64.length; i++) {
+      const c = b64.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+    }
+    return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+  }
+
+  // 剪贴板图片直接嵌入（截图/复制图片 → Ctrl+V）；编辑窗格与追踪编辑共用
+  function bindImagePaste(ta) {
+    if (!ta) return;
+    ta.addEventListener("paste", async (e) => {
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          e.preventDefault();
+          const file = it.getAsFile();
+          if (!file) return;
+          const dataUrl = await new Promise((res) => {
+            const r = new FileReader();
+            r.onload = () => res(String(r.result || ""));
+            r.readAsDataURL(file);
+          });
+          await insertImageData(ta, dataUrl);
+          return;
+        }
+      }
+    });
+  }
+
+  // 预览模式 Ctrl+V：图片直接嵌入并追加到文末（编辑/追踪模式由各自窗格处理）。
+  // 之前预览模式粘贴无任何反馈，用户会误以为图片已加入。
+  function bindPreviewPaste() {
+    document.addEventListener("paste", async (e) => {
+      const tgt = e.target;
+      if (tgt && (tgt.tagName === "TEXTAREA" || tgt.tagName === "INPUT" || tgt.isContentEditable)) return;
+      if (state.editMode || state.trackSession) return;
+      const tab = currentTab();
+      if (!tab || !tab.doc) return;
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          e.preventDefault();
+          const file = it.getAsFile();
+          if (!file) return;
+          const dataUrl = await new Promise((res) => {
+            const r = new FileReader();
+            r.onload = () => res(String(r.result || ""));
+            r.readAsDataURL(file);
+          });
+          const m = dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/);
+          if (!m) return;
+          const id = mediaHash(m[2]);
+          if (!tab.doc._media) tab.doc._media = {};
+          if (!tab.doc._media[id]) tab.doc._media[id] = { mime: m[1], data: m[2] };
+          const base = String(tab.doc.content || "").replace(/\n*$/, "\n");
+          applyDocContent(tab, base + "\n![图片](mdr-media://" + id + ")\n", "插入图片");
+          const kb = Math.max(1, Math.round((m[2].length * 3) / 4 / 1024));
+          toast("已嵌入图片并追加到文末（约 " + kb + " KB），按 Ctrl+S 保存");
+          return;
+        }
+      }
+    });
+  }
+
+  async function insertImageData(ta, pathOrDataUrl) {
+    const A = api();
+    let dataUrl = String(pathOrDataUrl || "");
+    if (!/^data:image\//i.test(dataUrl)) {
+      if (!A || !A.read_image_abs) { toast("当前环境不支持嵌入图片"); return; }
+      try { dataUrl = (await A.read_image_abs(dataUrl)) || ""; } catch (e) { dataUrl = ""; }
+    }
+    if (!/^data:image\//i.test(dataUrl)) { toast("无法读取图片文件（仅图片、≤25MB）"); return; }
+    const m = dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/);
+    if (!m) { toast("图片格式不支持"); return; }
+    const tab = (state.trackSession && state.tabs.find((t) => t.id === state.trackSession.tabId)) || currentTab();
+    if (!tab || !tab.doc) { toast("没有打开的文档"); return; }
+    const id = mediaHash(m[2]);
+    if (!tab.doc._media) tab.doc._media = {};
+    if (!tab.doc._media[id]) tab.doc._media[id] = { mime: m[1], data: m[2] };
+    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
+    const alt = val.slice(s, e) || "图片";
+    const ins = "![" + alt + "](mdr-media://" + id + ")";
+    ta.value = val.slice(0, s) + ins + val.slice(e);
+    ta.setSelectionRange(s + ins.length, s + ins.length);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.focus();
+    const kb = Math.max(1, Math.round((m[2].length * 3) / 4 / 1024));
+    toast("已嵌入图片（约 " + kb + " KB）");
+  }
+
   async function taImage(ta) {
     const A = api();
     if (!A || !A.pick_image) { toast("浏览器模式无法选择本地图片"); return; }
     let picked = "";
     try { picked = (await A.pick_image()) || ""; } catch (e) { return; }
     if (!picked) return; // 用户取消
-    let rel = picked.replace(/\\/g, "/");
-    const tab = currentTab();
-    const dir = (tab && tab.doc && tab.doc.dir) || "";
-    if (dir) {
-      const normDir = dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
-      if (rel.toLowerCase().startsWith(normDir.toLowerCase())) rel = rel.slice(normDir.length);
+    await insertImageData(ta, picked);
+  }
+
+  // 内容变更统一出口（命令类）：快照撤消 → 写回 → 编辑模式同步 textarea → 重渲染
+  function applyDocContent(tab, content, label) {
+    pushUndo(tab, label);
+    tab.doc.content = content;
+    if (state.editMode && state.doc === tab.doc) $("editor").value = content;
+    if (state.doc === tab.doc) renderDocIntoPage(tab.doc, { resetScroll: false, scroll: $("reader").scrollTop });
+    renderTabs();
+  }
+
+  // 相对路径图片引用（排除 data:/http/file/mdr-media/#）
+  const IMG_REF_SRC = "!\\[([^\\]]*)\\]\\(\\s*([^)\\s]+)(?:\\s+\"[^\"]*\")?\\s*\\)";
+  function relImageRefs(content) {
+    const re = new RegExp(IMG_REF_SRC, "g");
+    const out = [];
+    let m;
+    while ((m = re.exec(content || "")) !== null) {
+      const src = m[2];
+      if (/^(data:|https?:|file:|mdr-media:|#)/i.test(src)) continue;
+      out.push(src);
     }
-    const s = ta.selectionStart, e = ta.selectionEnd, val = ta.value;
-    const alt = val.slice(s, e) || "图片";
-    const ins = "![" + alt + "](" + rel + ")";
-    ta.value = val.slice(0, s) + ins + val.slice(e);
-    ta.setSelectionRange(s + ins.length, s + ins.length);
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
-    ta.focus();
+    return [...new Set(out)];
+  }
+
+  // 把缺失图片改写为可用路径：文档目录内 → 相对路径；目录外 → 复制进文档目录后相对引用
+  async function rewriteImageRefs(doc, map) {
+    const A = api();
+    const dirNorm = doc.dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+    const repl = {};
+    for (const src of Object.keys(map)) {
+      const p = map[src].replace(/\\/g, "/");
+      if (p.toLowerCase().startsWith(dirNorm.toLowerCase())) {
+        repl[src] = p.slice(dirNorm.length);
+        continue;
+      }
+      const base = p.split("/").pop().replace(/\.[^.]+$/, "");
+      let dataUrl = "";
+      try { dataUrl = (await A.read_image_abs(map[src])) || ""; } catch (e) {}
+      if (!dataUrl) continue;
+      let fname = "";
+      try { fname = (await A.write_asset(doc.dir, base, dataUrl)) || ""; } catch (e) {}
+      if (fname) repl[src] = fname;
+    }
+    if (!Object.keys(repl).length) return "";
+    const re = new RegExp(IMG_REF_SRC, "g");
+    return String(doc.content || "").replace(re, (full, alt, src) => (repl[src] ? "![" + alt + "](" + repl[src] + ")" : full));
+  }
+
+  // 打开文档后自动修复：相对图片缺失时，在当前目录树与最近记录里的旧目录中按文件名找回；
+  // 找到即复制到文档目录并改写相对路径（图片跟着文档走）。每个文档只尝试一次。
+  async function repairMissingImages(doc) {
+    const A = api();
+    if (!A || !A.file_exists || !A.find_files || !doc || !doc.dir || doc._repairTried) return;
+    doc._repairTried = true;
+    const refs = relImageRefs(doc.content);
+    if (!refs.length) return;
+    const missing = [];
+    for (const src of refs) {
+      let p = src;
+      try { p = decodeURIComponent(src); } catch (e) {}
+      let ok = false;
+      try { ok = await A.file_exists(doc.dir, p); } catch (e) {}
+      if (!ok) missing.push(src);
+    }
+    if (!missing.length) return;
+    // 候选目录：当前目录 + 最近记录中同名文档的旧目录（移动前的位置）
+    const dirs = [doc.dir];
+    const seen = new Set([doc.dir.toLowerCase()]);
+    const name = String(doc.name || "").toLowerCase();
+    for (const rp of (state.cfg.recent || [])) {
+      const s = String(rp).replace(/\\/g, "/");
+      const base = s.split("/").pop().toLowerCase();
+      const d = s.replace(/\/[^/]+$/, "");
+      if (base === name && d && !seen.has(d.toLowerCase())) {
+        seen.add(d.toLowerCase());
+        dirs.push(d);
+      }
+      if (dirs.length >= 4) break;
+    }
+    const map = {};
+    for (const src of missing) {
+      const base = src.replace(/\\/g, "/").split("/").pop();
+      let found = "";
+      for (const d of dirs) {
+        let hits = [];
+        try { hits = (await A.find_files(d, base, 3)) || []; } catch (e) {}
+        if (hits.length === 1) { found = hits[0]; break; }
+        if (hits.length > 1) break; // 同名多处：不猜
+      }
+      if (found) map[src] = found;
+    }
+    const n = Object.keys(map).length;
+    if (!n) {
+      toast(missing.length + " 张图片找不到；可用 编辑 → 修复图片路径… 指定图片文件夹");
+      return;
+    }
+    const out = await rewriteImageRefs(doc, map);
+    if (!out) { toast("图片找到但无法复制到文档目录（目录只读？）"); return; }
+    const tab = state.tabs.find((t) => t.doc === doc);
+    if (tab) applyDocContent(tab, out, "修复图片路径");
+    toast("已修复 " + n + " 张图片路径（图片已复制到文档所在文件夹）" + (missing.length > n ? "，" + (missing.length - n) + " 张未找到" : ""));
+  }
+
+  // 手动修复：选图片所在文件夹，按文件名找回缺失图片并改写引用
+  async function repairImagesManual() {
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("没有打开的文档"); return; }
+    const A = api();
+    if (!A || !A.pick_folder || !A.file_exists || !A.find_files) { toast("当前环境不支持"); return; }
+    const doc = tab.doc;
+    if (!doc.dir) { toast("请先保存文档再修复图片路径"); return; }
+    const refs = relImageRefs(doc.content);
+    if (!refs.length) { toast("文档里没有本地图片引用"); return; }
+    const missing = [];
+    for (const src of refs) {
+      let p = src;
+      try { p = decodeURIComponent(src); } catch (e) {}
+      let ok = false;
+      try { ok = await A.file_exists(doc.dir, p); } catch (e) {}
+      if (!ok) missing.push(src);
+    }
+    if (!missing.length) { toast("所有图片都能找到，无需修复"); return; }
+    let folder = "";
+    try { folder = (await A.pick_folder()) || ""; } catch (e) { return; }
+    if (!folder) return;
+    const map = {};
+    for (const src of missing) {
+      const base = src.replace(/\\/g, "/").split("/").pop();
+      let hits = [];
+      try { hits = (await A.find_files(folder, base, 6)) || []; } catch (e) {}
+      if (hits.length === 1) map[src] = hits[0];
+    }
+    const n = Object.keys(map).length;
+    if (!n) { toast("在所选文件夹里没找到这些图片"); return; }
+    const out = await rewriteImageRefs(doc, map);
+    if (!out) { toast("图片读取失败"); return; }
+    applyDocContent(tab, out, "修复图片路径");
+    toast("已修复 " + n + " 张图片路径" + (missing.length > n ? "，" + (missing.length - n) + " 张未找到" : ""));
+  }
+
+  // 把正文里的本地图片引用改写为嵌入媒体（原图入 doc._media，文末媒体块）
+  async function embedImages() {
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("没有打开的文档"); return; }
+    const A = api();
+    if (!A || !A.read_image_abs) { toast("当前环境不支持嵌入图片"); return; }
+    const content = tab.doc.content || "";
+    const dir = (tab.doc.dir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const re = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
+    const refs = [];
+    let m;
+    while ((m = re.exec(content)) !== null) {
+      const src = m[2];
+      if (/^(data:|https?:|file:|mdr-media:|#)/i.test(src)) continue;
+      refs.push({ alt: m[1], src });
+    }
+    if (!refs.length) { toast("没有可嵌入的本地图片引用"); return; }
+    const uniq = [...new Set(refs.map((r) => r.src))];
+    const ok = await confirmDialog("嵌入图片", "将把 " + uniq.length + " 张本地图片写入文档（文件会变大，原图随文档保存）。继续吗？", "嵌入");
+    if (!ok) return;
+    const media = tab.doc._media || (tab.doc._media = {});
+    const map = {};
+    let failed = 0, totalBytes = 0;
+    for (const src of uniq) {
+      let p = src;
+      try { p = decodeURIComponent(src); } catch (e) {}
+      const abs = /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\\\")
+        ? p
+        : (dir ? dir + "/" + p : p);
+      let dataUrl = "";
+      try { dataUrl = (await A.read_image_abs(abs)) || ""; } catch (e) { dataUrl = ""; }
+      const mm = dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/);
+      if (!mm) { failed++; continue; }
+      const id = mediaHash(mm[2]);
+      if (!media[id]) media[id] = { mime: mm[1], data: mm[2] };
+      map[src] = id;
+      totalBytes += Math.round((mm[2].length * 3) / 4);
+    }
+    const n = Object.keys(map).length;
+    if (!n) { toast("图片读取失败" + (failed ? "（" + failed + " 张）" : "")); return; }
+    const out = content.replace(re, (full, alt, src) => (map[src] ? "![" + alt + "](mdr-media://" + map[src] + ")" : full));
+    applyDocContent(tab, out, "嵌入图片");
+    toast("已嵌入 " + n + " 张图片（约 " + Math.max(1, Math.round(totalBytes / 1024)) + " KB）" + (failed ? "，" + failed + " 张失败" : ""));
+  }
+
+  // 把嵌入媒体写回文档目录并改回路径引用（反向迁移）
+  async function extractImages() {
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("没有打开的文档"); return; }
+    const A = api();
+    if (!A || !A.write_asset) { toast("当前环境不支持提取图片"); return; }
+    const media = tab.doc._media || {};
+    const ids = Object.keys(media);
+    if (!ids.length) { toast("文档内没有嵌入图片"); return; }
+    const dir = tab.doc.dir || "";
+    if (!dir) { toast("请先保存文档，再提取图片"); return; }
+    const ok = await confirmDialog("提取图片", "将把 " + ids.length + " 张嵌入图片写回文档目录，并把引用改回文件路径。继续吗？", "提取");
+    if (!ok) return;
+    const base = (tab.doc.name || "image").replace(/\.(md|markdown|txt)$/i, "");
+    const map = {};
+    let failed = 0;
+    for (const id of ids) {
+      const it = media[id];
+      try {
+        const rel = await A.write_asset(dir, base + "-" + id.slice(0, 6), "data:" + it.mime + ";base64," + it.data);
+        if (rel) map[id] = rel; else failed++;
+      } catch (e) { failed++; }
+    }
+    const n = Object.keys(map).length;
+    if (!n) { toast("图片写入失败"); return; }
+    const out = (tab.doc.content || "").replace(/!\[([^\]]*)\]\(\s*mdr-media:\/\/([0-9a-f]+)\s*\)/g,
+      (full, alt, id) => (map[id] ? "![" + alt + "](" + map[id] + ")" : full));
+    for (const id of Object.keys(map)) delete media[id];
+    if (!Object.keys(media).length) tab.doc._media = null;
+    applyDocContent(tab, out, "提取图片");
+    toast("已提取 " + n + " 张图片到文档目录" + (failed ? "，" + failed + " 张失败" : ""));
   }
 
   // 光标处插入文本（表格模板等）
@@ -1709,9 +2378,12 @@
   async function doExportDocx() {
     const tab = currentTab();
     if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
-    if (state.trackSession) closeTrackSession(true); // 导出前先提交追踪会话
     const A = api();
     if (!A || !A.export_docx) { toast("浏览器模式不支持导出 DOCX"); return; }
+    if (state.trackSession) closeTrackSession(true); // 导出前先提交追踪会话
+    const wasSeg = !!segState;
+    if (segState) await loadAllSegments(); // 分段模式：先展开全文（导出需要完整 DOM）
+    renderAllPendingMath(); // 懒渲染公式落地，行内公式按屏幕文本导出
     const base = (tab.doc.name || "document").replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_");
     toast("正在生成 DOCX…");
     try {
@@ -1755,6 +2427,8 @@
       else toast("导出失败：" + ((res && res.error) || "未知错误"));
     } catch (e) {
       toast("导出失败：" + (e && e.message ? e.message : e));
+    } finally {
+      if (wasSeg && segState) { segState.hold = false; updateSegmentWindow(true); } // 恢复滑动窗口
     }
   }
 
@@ -1764,23 +2438,30 @@
   // A4、无页眉页脚、保留背景，成功后自动打开 PDF。
   async function doPrint() {
     if (state.trackSession) closeTrackSession(true); // 打印前先提交追踪会话
+    const wasSeg = !!segState;
+    if (segState) await loadAllSegments(); // 分段模式：先展开全文（打印需要完整 DOM）
+    renderAllPendingMath(); // 懒渲染公式必须全部落地，否则 PDF 里是 TeX 源码
     const A = api();
-    if (A && A.print_to_pdf) {
-      const tab = currentTab();
-      if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
-      const base = (tab.doc.name || "document").replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_");
-      toast("正在生成 PDF…");
-      try {
-        const res = await A.print_to_pdf(base + ".pdf");
-        if (res && res.ok) toast("已导出 PDF（A4）");
-        else if (res && res.error === "canceled") { /* 用户取消，不打扰 */ }
-        else toast("导出失败：" + ((res && res.error) || "未知错误"));
-      } catch (e) {
-        toast("导出失败：" + (e && e.message ? e.message : e));
+    try {
+      if (A && A.print_to_pdf) {
+        const tab = currentTab();
+        if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
+        const base = (tab.doc.name || "document").replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_");
+        toast("正在生成 PDF…");
+        try {
+          const res = await A.print_to_pdf(base + ".pdf");
+          if (res && res.ok) toast("已导出 PDF（A4）");
+          else if (res && res.error === "canceled") { /* 用户取消，不打扰 */ }
+          else toast("导出失败：" + ((res && res.error) || "未知错误"));
+        } catch (e) {
+          toast("导出失败：" + (e && e.message ? e.message : e));
+        }
+        return;
       }
-      return;
+      window.print(); // 纯浏览器模式兜底
+    } finally {
+      if (wasSeg && segState) { segState.hold = false; updateSegmentWindow(true); } // 恢复滑动窗口
     }
-    window.print(); // 纯浏览器模式兜底
   }
 
   /* ---------------- quit ---------------- */
@@ -1882,6 +2563,8 @@
     clearFindMarks();
     state.find.q = q;
     if (!q) { updateFindCount(); return; }
+    if (segState) { doFindSegmented(q); return; }
+    renderAllPendingMath(); // 懒渲染公式先落地，保证按可见文本检索
     const content = $("content");
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
       acceptNode(n) {
@@ -1936,6 +2619,102 @@
     highlightCurrentFind();
   }
 
+  // 分段模式查找：源文本计数（与替换的源串口径一致），命中行 → 加载对应段
+  // → 段内 DOM 标记并滚动定位。未加载段不参与 DOM，但计数仍完整。
+  function doFindSegmented(q) {
+    const st = segState;
+    const src = String(st.doc.content || "");
+    const lower = src.toLowerCase(), ql = q.toLowerCase();
+    const matches = [];
+    let pos = 0, line = 0, last = 0;
+    while ((pos = lower.indexOf(ql, pos)) !== -1) {
+      for (let k = last; k < pos; k++) if (src.charCodeAt(k) === 10) line++;
+      last = pos;
+      matches.push({ line, mark: null });
+      pos += ql.length;
+    }
+    state.find.matches = matches;
+    state.find.idx = matches.length ? 0 : -1;
+    highlightCurrentFindSegmented();
+  }
+
+  function highlightCurrentFindSegmented() {
+    const st = segState;
+    const f = state.find;
+    if (!st) return;
+    // 清除旧标记（全文档，含已卸载段——卸载时 innerHTML 清空，标记随段消失）
+    document.querySelectorAll("#content mark.find-hl").forEach((m) => {
+      const p = m.parentNode;
+      if (!p) return;
+      p.replaceChild(document.createTextNode(m.textContent), m);
+      p.normalize();
+    });
+    f.matches.forEach((m) => { m.mark = null; });
+    if (f.idx < 0 || !f.matches[f.idx]) { updateFindCount(); return; }
+    const m = f.matches[f.idx];
+    const si = segmentForLine(m.line);
+    loadSegment(si);
+    const w = st.wrappers[si];
+    const ql = f.q.toLowerCase();
+    const walker = document.createTreeWalker(w, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        const v = n.nodeValue;
+        if (!v || !v.trim()) return NodeFilter.FILTER_REJECT;
+        const p = n.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        if (p.closest("[hidden]:not(.mermaid-src), .mermaid-svg, .code-copy, script, style, template, noscript")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const segMatches = [];
+    for (const node of nodes) {
+      const lower = node.nodeValue.toLowerCase();
+      let i = 0;
+      while ((i = lower.indexOf(ql, i)) !== -1) {
+        segMatches.push({ node, start: i, end: i + f.q.length, mark: null });
+        i += f.q.length;
+      }
+    }
+    const byNode = new Map();
+    segMatches.forEach((mm) => {
+      if (!byNode.has(mm.node)) byNode.set(mm.node, []);
+      byNode.get(mm.node).push(mm);
+    });
+    for (const [node, ms] of byNode) {
+      const text = node.nodeValue;
+      const frag = document.createDocumentFragment();
+      let p = 0;
+      for (const mm of ms) {
+        if (mm.start < p) continue;
+        if (mm.start > p) frag.appendChild(document.createTextNode(text.slice(p, mm.start)));
+        const mark = document.createElement("mark");
+        mark.className = "find-hl";
+        mark.textContent = text.slice(mm.start, mm.end);
+        mm.mark = mark;
+        frag.appendChild(mark);
+        p = mm.end;
+      }
+      if (p < text.length) frag.appendChild(document.createTextNode(text.slice(p)));
+      node.parentNode.replaceChild(frag, node);
+    }
+    // 当前命中：段内第一个位于目标行及之后的标记（行内多处命中按行号就近）
+    let target = null;
+    for (const mm of segMatches) {
+      const block = mm.mark.closest("[data-src-line]");
+      const ln = block ? Number(block.dataset.srcLine) : 0;
+      if (ln >= m.line) { target = mm.mark; break; }
+    }
+    if (!target && segMatches.length) target = segMatches[0].mark;
+    if (target) {
+      m.mark = target;
+      target.classList.add("find-hl-current");
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+    updateFindCount();
+  }
+
   function findStep(dir) {
     // 输入防抖（200ms）未触发时先按当前输入重查，避免 Enter/按钮用到上一轮结果
     const q = $("findInput").value.trim();
@@ -1943,9 +2722,9 @@
     const f = state.find;
     if (!f.matches.length) { updateFindCount(); return; }
     // 正文重渲染（主题切换/异步图渲染等）会使旧 mark 脱离文档——重建后再跳
-    if (f.matches.some((m) => m.mark && !m.mark.isConnected)) doFind(f.q);
+    if (!segState && f.matches.some((m) => m.mark && !m.mark.isConnected)) doFind(f.q);
     f.idx = (f.idx + dir + f.matches.length) % f.matches.length;
-    highlightCurrentFind();
+    if (segState) highlightCurrentFindSegmented(); else highlightCurrentFind();
   }
 
   function replaceNthInSource(src, q, r, nth) {
@@ -2202,7 +2981,7 @@
     if (!A) return;
     root.querySelectorAll("img[data-src]").forEach(async (img) => {
       const src = img.getAttribute("data-src");
-      if (/^(data:|https?:|file:)/i.test(src)) return;
+      if (/^(data:|https?:|file:|mdr-media:)/i.test(src)) return;
       try {
         const data = await A.read_asset(baseDir, src);
         if (data) img.src = data;
@@ -2333,9 +3112,20 @@
 
   function updateActiveToc() {
     const reader = $("reader");
+    const top = reader.getBoundingClientRect().top + 40;
+    if (segState) {
+      // 分段模式：DOM 里只有已加载段的标题，按 data-src-line 与 TOC 条目对齐
+      let activeLine = -1;
+      $("content").querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => {
+        if (h.getBoundingClientRect().top <= top) activeLine = Number(h.dataset.srcLine);
+      });
+      $("tocList").querySelectorAll(".toc-item").forEach((it) => {
+        it.classList.toggle("active", Number(it.dataset.line) === activeLine);
+      });
+      return;
+    }
     const heads = $("content").querySelectorAll("h1,h2,h3,h4,h5,h6");
     if (!heads.length) return;
-    const top = reader.getBoundingClientRect().top + 40;
     let activeIdx = -1;
     heads.forEach((h, i) => { if (h.getBoundingClientRect().top <= top) activeIdx = i; });
     const items = $("tocList").querySelectorAll(".toc-item");
@@ -2493,7 +3283,7 @@
   }
 
   /* ---------------- debug/test export ---------------- */
-  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, doPrint, renderPreviewNow, syncPreviewToCaret, syncEditorToPreview, toggleEditor, toggleTracking, openTrackSession, closeTrackSession, openShortcutDialog, closeShortcutDialog, COMMANDS, keyOf, comboOf, refreshShortcutHints, toggleRevising, acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions, addComment, addCommentReply, setCommentResolved, deleteComment, renderRevMargin, applyRevHosts, positionRevMargin, serializeDoc, normalizeDoc, buildMarkedSrc, performUndo, performTrackUndo, pushUndo, doFind, findStep, applyFmt, buildFmtBar, FMT_ACTIONS, buildDocxModel, rasterizeMermaidSvg, doExportDocx };
+  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, doPrint, renderPreviewNow, syncPreviewToCaret, syncEditorToPreview, toggleEditor, toggleTracking, openTrackSession, closeTrackSession, openShortcutDialog, closeShortcutDialog, COMMANDS, keyOf, comboOf, refreshShortcutHints, toggleRevising, acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions, addComment, addCommentReply, setCommentResolved, deleteComment, renderRevMargin, applyRevHosts, positionRevMargin, serializeDoc, normalizeDoc, buildMarkedSrc, performUndo, performTrackUndo, pushUndo, doFind, findStep, applyFmt, buildFmtBar, FMT_ACTIONS, buildDocxModel, rasterizeMermaidSvg, doExportDocx, jumpToLine, loadAllSegments, updateSegmentWindow, embedImages, extractImages, insertImageData, mediaHash, repairMissingImages, repairImagesManual, relImageRefs, rewriteImageRefs, segInfo: () => segState ? { segments: segState.idx.segments.length, loaded: segState.loaded.size, avgLine: Math.round(segState.avgLine * 10) / 10, heights: segState.heights.slice() } : null };
 
   /* ---------------- 应用内菜单栏控制器 ---------------- */
   // 菜单动作统一走 __mdr.menu(action)（与快捷键/原生菜单时代同一管线）。
@@ -2792,6 +3582,16 @@
 
   /* ---------------- boot ---------------- */
   async function boot() {
+    // 嵌入图片解析：mdr-media://id → 当前文档内存映射的 data URL（解析期同步完成）
+    if (window.MDRender && MDRender.setAssetResolver) {
+      MDRender.setAssetResolver((src) => {
+        if (typeof src !== "string" || !src.startsWith("mdr-media://")) return src;
+        const id = src.slice("mdr-media://".length);
+        const doc = state.doc;
+        const m = doc && doc._media && doc._media[id];
+        return m ? "data:" + m.mime + ";base64," + m.data : src;
+      });
+    }
     const cfg = await loadConfig();
     applyTheme(cfg.theme || "light");
     state.zoom = 1;
@@ -2830,6 +3630,7 @@
       requestAnimationFrame(() => {
         updateProgress();
         updateActiveToc();
+        if (segState) scheduleSegmentWindow(); // 分段模式：停稳后加载/卸载段
         // 反向同步：用户浏览预览时编辑器跟随（光标同步引起的滚动已上锁跳过）
         if (Date.now() >= previewScrollLockUntil) syncEditorToPreview();
         ticking = false;
@@ -2850,6 +3651,7 @@
     buildFmtBar($("fmtBar"), "editor");
     buildFmtBar($("trackFmtBar"), "trackText");
     bindTracking();
+    bindPreviewPaste();
     bindTabDnD();
     bindShortcutDialog();
     bindQuitModal();
@@ -2898,7 +3700,7 @@
   /* ---------------- self test (dev only, #selftest=1) ---------------- */
   /* 两阶段：early(DOMContentLoaded，监听器未绑) 只测渲染；final(pywebviewready
      后 300ms) 跑完整 UI 流程。main.py 只接受 phase==="final" 的结果。 */
-  function runSelfTest(isFinal) {
+  async function runSelfTest(isFinal) {
     const results = { progress: isFinal ? "final-start" : "early-start" };
     try {
       const md = [
@@ -2966,6 +3768,23 @@
       // 原始 HTML 块（转换产物的 HTML 表格/div）内的行内公式也要渲染
       const htmlMath = MDRender.parse('<table><tr><td>$g_{n}$</td><td>$m \\cdot s^{-1}$</td></tr></table>');
       results.katexHtmlBlock = htmlMath.indexOf("katex") !== -1 && htmlMath.indexOf("$g_{n}$") === -1;
+      // 大文档懒渲染：lazyMath 输出占位（data-tex），renderMathInner 可补渲染
+      const lazyHtml = MDRender.parse("$$\n\\omega_c=1\n$$", { lazyMath: true });
+      results.katexLazy = lazyHtml.indexOf("math-pending") !== -1 && lazyHtml.indexOf("data-tex") !== -1
+        && MDRender.renderMathInner("\\omega_c=1", true).indexOf("katex") !== -1;
+
+      // 分段索引：围栏内空行不切段、段行号连续覆盖全文、标题/引用定义收集
+      const segLines = ["para", "", "```", "code", "", "code", "```", ""];
+      for (let i = 0; i < 30000; i++) segLines.push("x" + i, "");
+      segLines.push("# H", "");
+      const segIdx = MDRender.buildSegments(segLines.join("\n"));
+      results.segIndex = segIdx.segments.length > 1
+        && segIdx.segments.every((s, i) => i === 0 || s.startLine === segIdx.segments[i - 1].endLine + 1)
+        && segIdx.segments[0].endLine > 7
+        && segIdx.headings.length === 1 && segIdx.headings[0].text === "H";
+      // 段解析：全局 refs 生效 + data-src-line 带全文行号偏移
+      const segHtml = MDRender.parse("see [x][r]\n", { refs: { r: { href: "http://a", title: "" } }, lineOffset: 100 });
+      results.segParse = segHtml.indexOf('href="http://a"') !== -1 && segHtml.indexOf('data-src-line="100"') !== -1;
 
 
       // perf smoke: 200KB doc renders in < 2s
@@ -3699,6 +4518,18 @@
       tta.setSelectionRange(0, tta.value.length);
       M.applyFmt("trackText", "bold");
       results.uiFmtTrack = tta.value.includes("**") && $("trackFmtBar").querySelectorAll(".fmt-btn").length > 0;
+      // 追踪编辑：Ctrl+V 粘贴图片 → 嵌入媒体 + 短引用
+      {
+        const dt = new DataTransfer();
+        dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "t.png", { type: "image/png" }));
+        const pev = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(pev, "clipboardData", { value: dt });
+        tta.dispatchEvent(pev);
+        await new Promise((r) => setTimeout(r, 400));
+        const ptab = currentTab();
+        results.uiTrackPasteImage = tta.value.indexOf("mdr-media://") !== -1
+          && !!ptab && !!ptab.doc._media && Object.keys(ptab.doc._media).length > 0;
+      }
       M.closeTrackSession(false);
       $("btnTrack").dispatchEvent(new MouseEvent("click", { bubbles: true })); // 退出追踪模式
       exitEditMode();
@@ -3791,7 +4622,67 @@
         && dm2png.some((b) => b.t === "mermaid" && (b.img || "").startsWith("data:image/png") && b.w === 12 && b.h === 5)
         && dm2.some((b) => b.runs && b.runs.some((r) => r.img && r.img.startsWith("data:image/png")));
       while (state.tabs.length) closeTab(state.tabs[0].id);
+
+      // ---- 嵌入媒体块（mdr-media：图片原图随文档保存）----
+      {
+        const mediaSrc = "# 媒体\n\n![x](mdr-media://abc123)\n\n<!-- mdr-media: {\"version\":1,\"items\":[{\"id\":\"abc123\",\"mime\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]} -->\n";
+        const md = normalizeDoc({ path: "C:\\t\\m.md", name: "m.md", dir: "C:\\t", content: mediaSrc });
+        results.mediaNormalize = !!md._media && !!md._media.abc123
+          && md.content.includes("mdr-media://abc123") && md.content.indexOf("<!--") === -1;
+        const ser = serializeDoc({ doc: md, rev: null });
+        const md2 = normalizeDoc({ path: "C:\\t\\m.md", name: "m.md", dir: "C:\\t", content: ser });
+        results.mediaRoundTrip = !!md2._media && !!md2._media.abc123 && md2.content === md.content;
+        // 幂等：同一对象重复 normalize 不清空媒体（同进程重开 md 的回归）
+        const mdDouble = normalizeDoc({ path: "C:\\t\\m.md", name: "m.md", dir: "C:\\t", content: mediaSrc });
+        normalizeDoc(mdDouble);
+        results.mediaIdempotent = !!mdDouble._media && !!mdDouble._media.abc123;
+        // rev 块保持在媒体块之后（rev 正则锚定文末）
+        const ser2 = serializeDoc({ doc: md2, rev: { revisions: [{ id: "r1", status: "pending", line: 1 }], comments: [] } });
+        results.mediaRevOrder = ser2.indexOf("mdr-media:") < ser2.indexOf("```mdr-rev");
+        const md3 = normalizeDoc({ path: "C:\\t\\m.md", name: "m.md", dir: "C:\\t", content: ser2 });
+        results.mediaRevBoth = !!md3._media && !!md3._rev
+          && md3.content.indexOf("<!--") === -1 && md3.content.indexOf("```mdr-rev") === -1;
+        // 解析器钩子：mdr-media://id → 内存映射 data URL
+        const prevDoc = state.doc;
+        state.doc = md2;
+        const mediaHtml = MDRender.parse(md2.content, {});
+        state.doc = prevDoc;
+        results.mediaResolve = mediaHtml.indexOf('src="data:image/png;base64,iVBORw0KGgo="') !== -1;
+        // 旧附件式文档零影响
+        const oldDoc = normalizeDoc({ path: "C:\\t\\o.md", name: "o.md", dir: "C:\\t", content: "![p](pic.png)\n" });
+        results.mediaOldCompat = oldDoc._media === null && oldDoc.content === "![p](pic.png)\n";
+        // 相对图片引用收集（排除 data/http/mdr-media/#）
+        const rels = relImageRefs("![a](pic.png) ![b](data:image/png;base64,x) ![c](mdr-media://abc) ![d](https://x/y.png) ![e](sub/pic2.jpg)");
+        results.mediaRelRefs = rels.length === 2 && rels[0] === "pic.png" && rels[1] === "sub/pic2.jpg";
+        // 预览模式 Ctrl+V：图片嵌入并追加文末
+        M.renderDoc({ path: "C:\\t\\pv.md", name: "pv.md", dir: "C:\\t", content: "# 预览粘贴\n\n正文。\n" });
+        const dt2 = new DataTransfer();
+        dt2.items.add(new File([new Uint8Array([137, 80, 78, 71])], "p.png", { type: "image/png" }));
+        const ev2 = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(ev2, "clipboardData", { value: dt2 });
+        document.body.dispatchEvent(ev2);
+        await new Promise((r) => setTimeout(r, 400));
+        const pvTab = currentTab();
+        results.uiPreviewPasteImage = pvTab.doc.content.indexOf("mdr-media://") !== -1
+          && !!pvTab.doc._media && Object.keys(pvTab.doc._media).length > 0;
+        pvTab.savedContent = pvTab.doc.content;
+        closeTab(pvTab.id);
       }
+
+      // ---- 分段滑动窗口（>300KB 文档）----
+      const bigSegSrc = Array.from({ length: 12000 }, (_, i) => `## 节 ${i}\n\n段落${i} **粗** *斜* \`code\`\n`).join("\n");
+      M.renderDoc({ path: "C:\\t\\bigseg.md", name: "bigseg.md", dir: "C:\\t", content: bigSegSrc });
+      const segInfo = M.segInfo();
+      results.uiSegIndex = !!segInfo && segInfo.segments > 1;
+      results.uiSegBounded = !!segInfo && segInfo.loaded > 0 && segInfo.loaded < segInfo.segments;
+      results.uiSegWrappers = $("content").querySelectorAll(".seg").length === (segInfo ? segInfo.segments : -1);
+      results.uiSegJump = M.jumpToLine(0) === true && !!$("content").querySelector('.seg[data-seg="0"]:not(.seg-ph)');
+      results.uiSegToc = $("tocList").querySelectorAll(".toc-item").length > 0;
+      M.doFind("段落5");
+      results.uiSegFind = state.find.matches.length > 0 && $("content").querySelectorAll("mark.find-hl").length > 0;
+      closeTab(state.activeTabId);
+      }
+
 
       results.total = Object.keys(results).filter((k) => k !== "error").every((k) => results[k]) && !results.error;
     } catch (e) {

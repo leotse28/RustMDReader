@@ -286,3 +286,70 @@ Rust 版（rfd/Win32 原生格式）：`Markdown Text (*.md;*.markdown;*.mdown;*
 - **自检**：新增 katexHtmlBlock（`<table><td>$g_{n}$</td>...` 解析结果含 katex 且无字面 `$g_{n}$`）。
 - **验证**：等价 HTML 表格（18 单元格，13 个含公式）+ docvortex-algorithm div（7 处行内公式）实测——全部渲染、零字面 `$...$` 残留；截图确认；自检 ×3 全绿。
 - 版本 1.9.1 → 1.9.2（修订位：缺陷修复）。
+
+## 32. 超大文档分段滑动窗口渲染（v1.10.0，用户要求：大 md 不卡死）
+
+用户反馈超大 md（数 MB～数十 MB）打开/滚动卡死、内存暴涨。实测 3.4MB 文档全量渲染 WebView2 +670MB（20MB 文档需 4GB+ 必崩），编辑模式进入卡死 >600s。
+
+- **段索引（markdown.js buildSegments）**：按行扫描，在「空行且不在 ``` 围栏 / $$ 数学块内」切段；目标 128KB 或 1500 行（先到为准），无安全切点允许放大到 1MB；同时收集标题索引（TOC 用）与链接引用定义（各段解析共用）。
+- **段解析（parse opts）**：`opts.refs` 传入全局引用定义（段内定义仍剥离）；`opts.lineOffset` 把段内行号映射回全文行号（data-src-line 全局一致，TOC/查找/修订锚点跨段可用）。
+- **滑动窗口（app.js）**：段容器常驻（未加载段为等高占位），只保留视口上下各 2 屏的段内容；滚动停稳 120ms 后更新窗口（快速滚动期间只显示占位，不追着加载）；段在视口上方时按实测高度补偿 scrollTop，避免内容跳动；段 HTML LRU 24 段；字号缩放时未加载段占位高度按比例校准。
+- **LaTeX 不降级**：段在视口外即预加载，公式由 IntersectionObserver（rootMargin 2000px）在进入可见区前渲染完成；打印/导出/查找前全量展开（hold 标志禁止展开期间卸载），完成后恢复窗口。
+- **功能适配**：TOC 由段索引标题构建（data-line 跳转）；查找改为源文本计数（与替换口径一致）+ 命中行加载对应段 + 段内 DOM 标记；打印/导出先 loadAllSegments 全量展开（大文档数秒，toast 进度）；编辑模式退出时清空 textarea（隐藏 2.7MB textarea 实测 ~9s，内容已在 tab.doc 中，重进恢复）。
+- **实测（3.43MB / 1 万节）**：打开 232ms（原 1376ms）；DOM 节点 ~2600（原数十万）；全文档滚动扫一遍内存仅 +20MB；段高估算误差 <1%（实测 48190 vs 估算 48504）；TOC 跳转 ~30ms；查找 1 万命中即时计数；编辑模式退出 10.8s → 0.49s（进入 ~2.3s，textarea 赋值固有）。
+- **自检**：segIndex（围栏内空行不切段/段行号连续覆盖全文/标题收集）、segParse（全局 refs + 行号偏移）、uiSeg*（分段渲染/窗口有界/跳转/查找）。
+- 版本 1.9.2 → 1.10.0（次版本：新功能）。
+
+## 33. 图片原图嵌入文档（v1.11.0，用户要求：像 Word 一样图片随文档保存）
+
+用户要求把图片原图直接嵌入 `.md`（而非引用外部附件）。先出分析方案（路径 2：文末媒体块）确认后实施。
+
+- **文档格式**：文末单行 HTML 注释 `<!-- mdr-media: {"version":1,"items":[{"id","mime","data"}]} -->` 集中存放 base64 原图；正文只写短引用 `![alt](mdr-media://<内容哈希>)`。注释形式对旧版/第三方不可见（不会把巨量 base64 当代码块渲染）；mdr-rev 块保持在最后（rev 正则锚定文末）。
+- **载入/保存（app.js normalizeDoc/serializeDoc）**：载入剥离媒体块进 `doc._media`（与 mdr-rev 同模式，循环剥离两种块兼容任意顺序）；保存时正文与媒体块之间留一空行（往返幂等）；旧附件式文档零改动（无块则 `_media=null`，路径引用照旧）。
+- **渲染（markdown.js setAssetResolver + app.js boot）**：解析期把 `mdr-media://id` 同步解析为内存映射的 data URL（无需桥接异步读盘）；`resolveImages` 跳过 `mdr-media:`。
+- **插入（app.js insertImageData/taImage/paste）**：选图或 Ctrl+V 粘贴截图 → 读字节 → FNV-1a 64 位内容哈希 id（同图去重）→ 入 `_media` → 插入短引用；>25MB/非图片拒绝。
+- **命令（编辑菜单）**：嵌入图片…（扫描本地路径引用 → 确认 → 批量改写为嵌入）、提取图片…（媒体写回文档目录并改回路径引用，重名自动加后缀）。
+- **桥接（Rust）**：fsops `read_image_abs`（任意绝对路径→data URL，仅图片、≤25MB）、`write_asset`（data URL→落盘，返回文件名）；bridge dispatch + pywebview-shim 方法表。
+- **兼容**：旧版打开带媒体块的文档——块不可见、图片裂图但数据不丢（纯文本，旧版保存不删）；新版打开旧文档零迁移。
+- **实测（CDP）**：路径引用 → 嵌入（内容变 mdr-media://、预览 data URL、保存文件含块）→ 移走原图重载仍显示（自包含）→ 提取（290 字节原样写回、引用改回路径）→ 粘贴 data URL 直接嵌入；自检 ×3 全绿（新增 mediaNormalize/mediaRoundTrip/mediaRevOrder/mediaRevBoth/mediaResolve/mediaOldCompat），cargo test 18/18（新增 read_image_abs_data_url/write_asset_round_trip）。
+- 版本 1.10.0 → 1.11.0（次版本：新功能）。
+
+## 34. 移动 md 文件后图片丢失自动修复（v1.11.1，用户反馈：移动文件后图片显示不出来）
+
+用户把附件引用式文档移到别的文件夹后图片裂图（嵌入媒体块文档不受影响，实测移动后正常）。
+
+- **自动修复（app.js repairMissingImages）**：打开文档后扫描相对图片引用，缺失时按文件名在「当前目录树（深 3）」与「最近记录中同名文档的旧目录（移动前位置）」查找；唯一命中即复制到文档所在文件夹（桥接 read_image_abs + write_asset）并改写为相对路径，toast 报告；同名多处不猜，提示手动修复。每文档只尝试一次。
+- **手动修复（编辑 → 修复图片路径…）**：无最近记录时，选图片现所在文件夹（深 6 递归）按文件名找回，同样复制 + 改写。
+- **桥接（Rust）**：fsops `file_exists`（存在性检查，不读内容）、`find_files`（文件名大小写不敏感递归查找，深度 ≤6，跳过隐藏目录，2 万条目预算）；顺带修正 write_asset 的 SVG 扩展名（svg+xml → svg）。
+- **实测（CDP）**：A 目录打开（写入最近记录）→ 仅移动 doc.md 到 B → 打开 B 自动找回并复制 pic.png（290B 原样）→ 图片正常；全新配置（无最近记录）→ 打开裂图并提示 → 手动修复选 A 目录 → 复制 + 改路径成功。
+- **自检**：mediaRelRefs；cargo test 19/19（新增 file_exists_and_find_files、SVG 扩展名断言）。
+- 版本 1.11.0 → 1.11.1（修订位：缺陷修复）。
+
+## 35. 追踪编辑支持粘贴图片（v1.11.2，用户反馈：追踪编辑模式 Ctrl+V 粘贴图片未实现）
+
+粘贴处理原先只绑定在编辑窗格 `#editor`，追踪编辑的 `#trackText` 没有绑定。
+
+- **共享绑定（app.js bindImagePaste）**：粘贴处理抽为 `bindImagePaste(ta)`，`bindEditor`（#editor）与 `bindTracking`（#trackText）共用；剪贴板图片 → FileReader → data URL → `insertImageData` 嵌入并插入 `mdr-media://` 短引用。
+- **会话标签定位**：`insertImageData` 的媒体映射写入改为优先 `state.trackSession.tabId` 对应标签（追踪会话期间切标签也不会写错文档）。
+- **自检**：runSelfTest 改为 async（粘贴走 FileReader 异步）；新增 uiTrackPasteImage——模拟 DataTransfer 图片粘贴到 trackText，断言值含 mdr-media:// 且媒体映射非空。
+- **实测（CDP）**：真实 PNG 粘贴进追踪会话 → 短引用 + 媒体入映射（同图命中内容哈希去重）→ 提交后预览 naturalWidth 64 正常渲染。
+- 版本 1.11.1 → 1.11.2（修订位：缺陷修复）。
+
+## 36. 预览模式粘贴图片无反馈修复（v1.11.3，用户反馈：新增图片后文件大小未变）
+
+全链路实测：编辑粘贴 / 追踪粘贴 / 工具栏选图 / 内容去重 / 保存 / 移文件重开 均正常（32B 文档贴 438KB 图 → 584KB；重复图仅增引用文本 39B）。发现真实缺口：**预览（阅读）模式下 Ctrl+V 无任何反应**——粘贴处理只存在于编辑/追踪窗格，用户会误以为图片已加入。
+
+- **预览粘贴（app.js bindPreviewPaste）**：文档级 paste 处理（跳过 textarea/input/contenteditable 与编辑/追踪模式），剪贴板图片 → 嵌入媒体 → 追加 `![图片](mdr-media://id)` 到文末 → toast「已嵌入图片并追加到文末（约 N KB），按 Ctrl+S 保存」。
+- **自检**：新增 uiPreviewPasteImage（模拟 DataTransfer 图片粘贴到 document.body，断言文末出现短引用且媒体映射非空）。
+- **实测（CDP）**：预览模式粘贴 280KB 图 → 文末短引用 + 预览渲染（naturalWidth 640）→ 保存后文件 26B → 374KB。
+- 版本 1.11.2 → 1.11.3（修订位：缺陷修复）。
+
+## 37. 同进程重开文档丢失嵌入图片/修订（v1.11.4，用户反馈：保存后不退出程序重开 md 图片不显示）
+
+用户实测：编辑模式粘贴图片、保存后不退出程序重新打开同一 md，图片裂图；退出程序再开正常（文件本身正确）。
+
+- **根因**：openInTab 先 `normalizeDoc(doc)`（剥离媒体/修订块进 doc._media/_rev），命中已打开标签时又 `activateTab(existing.id, doc)`，其中再次 `normalizeDoc(newDoc)`——块已被剥离，第二次调用开头把 _media/_rev 重置为 null → 内存映射清空，`mdr-media://` 无法解析。修订块（mdr-rev）同样受影响（同进程重开丢修订/批注）。
+- **修复**：① activateTab 不再重复 normalize（openInTab 已处理）；② normalizeDoc 幂等——内容中已无对应块时保留上次解析结果（prevRev/prevMedia 回填）。
+- **自检**：新增 mediaIdempotent（同一对象连续 normalize 两次媒体不丢）。
+- **实测（CDP）**：编辑粘贴 → 保存 → 同进程 openFile 重开：_media 保留、图片 naturalWidth>0；修订文档同进程重开 revisions 保留（before=1/after=1）。
+- 版本 1.11.3 → 1.11.4（修订位：缺陷修复）。
