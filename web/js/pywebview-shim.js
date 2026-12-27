@@ -11,7 +11,7 @@
   var pending = new Map();
   var METHODS = [
     "get_config", "set_config", "get_version",
-    "take_startup_file", "take_dropped",
+    "take_startup_file", "take_dropped", "is_new_window", "open_new_window",
     "pick_file", "pick_folder", "pick_image",
     "open_path", "reload_doc", "list_folder", "list_subfolder",
     "read_asset", "read_image_abs", "write_asset", "file_exists", "find_files", "save_file", "save_file_as",

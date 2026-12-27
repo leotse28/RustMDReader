@@ -32,6 +32,7 @@ pub struct Api {
     pub cfg: Cfg,
     pub startup_file: Option<String>,
     pub open_paths: Vec<String>,
+    pub new_window: bool,
 }
 
 const UI_METHODS: &[&str] = &["pick_file", "pick_folder", "pick_image", "save_file_as", "print_to_pdf", "export_docx"];
@@ -48,8 +49,8 @@ fn arg_str(args: &[Value], i: usize) -> String {
 }
 
 impl Api {
-    pub fn new(cfg: Cfg, startup: Option<String>) -> Self {
-        Self { cfg, startup_file: startup, open_paths: Vec::new() }
+    pub fn new(cfg: Cfg, startup: Option<String>, new_window: bool) -> Self {
+        Self { cfg, startup_file: startup, open_paths: Vec::new(), new_window }
     }
 
     pub fn dispatch(
@@ -81,6 +82,29 @@ impl Api {
             "take_dropped" => {
                 let paths = std::mem::take(&mut self.open_paths);
                 Ok(json!(paths))
+            }
+            // 标签拖出独立窗口：本进程是否以 --new-window 启动（是则跳过会话恢复）
+            "is_new_window" => Ok(Value::Bool(self.new_window)),
+            // 把指定文件在新的独立窗口（新进程）中打开；成功返回 true。
+            // 子进程带 --new-window：不参与单实例转发、不恢复会话，只打开该文件。
+            "open_new_window" => {
+                let path = arg_str(args, 0);
+                if path.is_empty() {
+                    return Ok(Value::Bool(false));
+                }
+                let Ok(exe) = std::env::current_exe() else {
+                    return Ok(Value::Bool(false));
+                };
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--new-window").arg(&path);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const DETACHED_PROCESS: u32 = 0x0000_0008;
+                    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                }
+                Ok(Value::Bool(cmd.spawn().is_ok()))
             }
             "pick_file" => self.pick_file(ui.ok_or("窗口未就绪")?),
             "pick_folder" => self.pick_folder(ui.ok_or("窗口未就绪")?),

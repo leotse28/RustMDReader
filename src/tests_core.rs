@@ -256,3 +256,38 @@ fn config_json_shape() {
     assert!(s.contains("\"theme\": \"light\""));
     assert!(s.contains("\"maxWidth\": 1280"));
 }
+
+#[test]
+fn asset_version_consistent() {
+    // web/version.txt 必须与 Cargo.toml 版本一致：内嵌资产版本守卫（main.rs
+    // 启动时比对）依赖它识别"新 exe + 旧资产表"的构建缓存问题。
+    let v = fs::read_to_string("web/version.txt")
+        .expect("web/version.txt 缺失")
+        .trim()
+        .to_string();
+    assert_eq!(
+        v,
+        env!("CARGO_PKG_VERSION"),
+        "web/version.txt 与 Cargo.toml 版本不一致：发版时两者必须同步修改"
+    );
+}
+
+#[test]
+fn new_window_rpc_contract() {
+    // --new-window 实例标志与拖出 RPC 的空路径拒绝（不真正拉起进程）
+    let (tx, _rx) = std::sync::mpsc::channel::<crate::bridge::Uev>();
+    let mut api = crate::bridge::Api::new(default_config(), None, false);
+    assert_eq!(
+        api.dispatch("is_new_window", &[], None, &tx).unwrap(),
+        Value::Bool(false)
+    );
+    let mut api2 = crate::bridge::Api::new(default_config(), None, true);
+    assert_eq!(
+        api2.dispatch("is_new_window", &[], None, &tx).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        api.dispatch("open_new_window", &[Value::String(String::new())], None, &tx).unwrap(),
+        Value::Bool(false)
+    );
+}

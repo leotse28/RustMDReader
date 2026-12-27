@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "mdreader"
-version = "1.11.4"
+version = "1.16.0"
 dependencies = [
  "base64 0.22.1",
  "docx-rs",

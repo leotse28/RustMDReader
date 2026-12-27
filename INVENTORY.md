@@ -353,3 +353,107 @@ Rust 版（rfd/Win32 原生格式）：`Markdown Text (*.md;*.markdown;*.mdown;*
 - **自检**：新增 mediaIdempotent（同一对象连续 normalize 两次媒体不丢）。
 - **实测（CDP）**：编辑粘贴 → 保存 → 同进程 openFile 重开：_media 保留、图片 naturalWidth>0；修订文档同进程重开 revisions 保留（before=1/after=1）。
 - 版本 1.11.3 → 1.11.4（修订位：缺陷修复）。
+
+## 38. 侧栏改为「目录 / 文件 / 最近」+ 标签拖出独立窗口（v1.12.0，用户需求）
+
+- **侧栏页签**由「文件 大纲 最近」改为「目录 文件 最近」：目录（文档标题）提到第一位并**默认显示**；菜单 / 工具栏 / 快捷键提示中「文档大纲」更名「文档目录」。**打开文件夹时自动切到「文件」页**并展开侧栏（修复：此前停在当前页签，文件列表不可见）。
+- **标签拖出成独立窗口（Chrome 式）**：把标签拖到标签栏外放开 → 以 `--new-window <path>` 启动新进程窗口，只装该标签；原窗口关闭该标签。
+  - Rust：`Api::new` 增加 `new_window` 标志；新 RPC `is_new_window`（查询本进程是否拖出实例）与 `open_new_window(path)`（DETACHED_PROCESS 拉起子进程）；`--new-window` 实例**跳过单实例裁决**（不转发不监听）。shim METHODS 同步。
+  - JS：boot 查询 `is_new_window`，拖出实例跳过 `restoreSession`；`saveSession` 在 newWindowMode 下**不写共享配置**（防止覆盖主窗口会话——两窗口共用 exe 旁同一 config）。`tearOffTab` 拒绝：无路径（未保存新建）/ 有未保存修改 / 仅剩一个标签，toast 提示。
+  - 拖出判定**双路径**：① 原生 DnD——dragend 时页内未收到 drop（新增 `dropReceived` 标志；修复此前用 dropTargetId 误判：拖拽途中掠过其他标签会置位且离开页面后无 dragover 清除）且指针在视口外（`dragleave` relatedTarget=null 或坐标越界；Chromium 窗口外放开可能报真实越界坐标也可能报 0,0，两者都判）；② 指针兜底——pointerdown 时 `setPointerCapture`，若原生 DnD 未启动（WebView2 偶发不触发 dragstart），窗口外 pointerup 同样触发拖出；原生 DnD 启动时 pointercancel 自动让位，不会重复触发。
+  - 实测（真实鼠标 E2E ×4，前台切换后）：拖出后 2 进程、新窗口仅含拖出标签且不恢复会话、主窗口移除该标签、共享配置会话未被新窗口覆盖；页内拖拽排序回归正常。
+  - 已知限制：SendInput 合成输入下 WebView2 不投递内部拖拽的 dragover/drop（dragstart/dragend 正常）——平台怪癖，真实鼠标不受影响（v1.4.0 重排序以来无用户反馈问题）；拖出窗口自身的标签集不持久化（单一共享配置文件，Chrome 式每窗口会话需配置分文件，暂不做）。
+- 自检新增：uiSidebarTabOrder、uiSidebarDefaultToc、uiTearOffRefuseNoPath、uiTearOffRefuseDirty；cargo 新增 new_window_rpc_contract（共 20 项）。
+- 版本 1.11.4 → 1.12.0（次版本：新功能）。
+
+## 39. 拖出标签栏即可触发独立窗口（v1.12.1，用户反馈：必须拖到桌面/任务栏才生效）
+
+用户实测：v1.12.0 拖出标签后必须拖到窗口外（桌面/任务栏）松手才生成独立窗口；拖出标签栏但仍在窗口内（正文区等）松手无效。
+
+- **修复**：拖出判定改为 Chrome 式"释放点在标签栏外即触发"——新增 `pointOutsideTabbar(x, y, margin)` 谓词（#tabbar 矩形外扩 10px 容差，防止贴栏误操作），dragend 与指针兜底 pointerup 均采用；窗口外释放的原有判定（dragOutside / 坐标越界 / 0,0）保留为超集。
+- **位置跟踪**：新增文档级 passive dragover 监听记录 `lastDragPos`（dragend 在窗口外可能报 0,0，用最后已知位置兜底）；dragstart 时初始化。
+- **顺带修复（拖放遮罩误弹）**：`setupDropZone` 原对任何拖拽（含内部标签拖拽）显示"拖放文件"遮罩并在 window 上无条件 preventDefault/接管 drop；现以 `dataTransfer.types` 含 "Files" 为准（`isFileDrag`），标签拖拽经过正文区不再弹遮罩、window drop 不再吞内部释放事件。
+- 自检新增 uiTearOffBarGeom（栏内 false / 栏下 true / 栏上 true / 窗口外 true）。
+- **实测（真实鼠标 E2E ×4）**：拖到正文区松手 → 拖出 ✓；拖到工具栏方向松手 → 拖出 ✓；拖到窗口外（任务栏）→ 拖出 ✓（回归）；栏内横向拖拽 → 不拖出 ✓。
+- 版本 1.12.0 → 1.12.1（修订位：缺陷修复）。
+
+## 40. 标签 X 关闭失效 + 拖拽"禁止"光标（v1.12.2，用户反馈 ×2）
+
+- **X 关闭失效**（v1.12.0 引入的回归）：指针捕获兜底对落在 `.tab-close` 上的 pointerdown 也执行 `setPointerCapture`，指针捕获会把后续 click 重定向到捕获元素（标签本身），X 按钮的 click 监听器收不到事件 → 点 X 关不掉。修复：pointerdown 落在关闭按钮上时跳过捕获（原生 DnD 拖出不受影响——dragstart 在标签任意位置仍可触发）。
+- **拖拽"禁止"光标**：内部标签拖拽经过标签栏以外区域（正文/侧栏/工具栏）时无 dragover preventDefault，浏览器判定"不可放置"，光标显示圆圈斜杠。修复：文档级 capture dragover 在 `dragId != null` 期间全局 `preventDefault()` + `dropEffect = "move"`；配套文档级 drop 捕获阻止默认行为（拖出判定仍统一由 dragend 处理，栏外释放 → 拖出语义不变）。
+- **加固**：pointerdown 时清空陈旧原生拖拽会话（dragId/dropTargetId/dragOutside/dropReceived）——dragend 偶发丢失时 dragId 残留，迟到的 dragend 可能对旧标签误触发拖出。
+- 自检新增：uiTabCloseAfterPointer（pointerdown 落 X 后 click 仍能关闭）、uiDragCursorAllowed（内部拖拽期间 content 上 dragover 被 preventDefault）、uiDragCursorNoTear（容器 drop + dragend 不触发拖出）；修正上版自检 uiTabClose 断言顺序（X 回归测试插入位置导致标签数错乱）。
+- **实测（真实鼠标）**：点 X → 标签关闭 ✓；拖到正文区松手 → 拖出 ✓（新进程）；自检 ×3 全绿、cargo 20/20。
+- 已知：SendInput 合成输入下 WebView2 偶发不投递 dragover/pointermove（测试环境怪癖，真实鼠标不受影响；自检以合成事件覆盖判定逻辑）。
+- 版本 1.12.1 → 1.12.2（修订位：缺陷修复）。
+
+## 41. 阅读模式行号 + 主工具栏插入图片 + 版本一致性守卫（v1.13.0，用户需求 ×2）
+
+- **背景 A**：用户称"丢失了 1.11.4 的图片嵌入功能"。实测六条链路（编辑粘贴/保存重开/预览粘贴/embedImages 菜单/格式栏按钮/拖出窗口）全部正常，git diff v1.11.4..HEAD 图片代码零改动——判定为用户侧运行了旧构建（新版本号 exe + 旧内嵌前端，表现为"新功能丢失"）。对策：版本守卫（见 C）+ 主界面插入图片按钮提升可发现性（见 B）。
+- **背景 B**：用户要求主界面（阅读模式）像编辑模式一样显示行号。
+- **A. 阅读模式行号**：渲染器已在顶层块注入 `data-src-line`（0 基，分段模式经 lineOffset 映射全文行号）。`decorateLineNumbers(root)` 给每个带锚点的块插入 `<span class="mdr-ln">N</span>`（N = data-src-line + 1，绝对定位 left:-46px，块加 `.mdr-ln-host{position:relative}` 随块高度自动对齐；`:scope > .mdr-ln` 判重保证幂等）；`stripLineNumbers` 反向清理；`applyLineNumbers` 按 `cfg.lineNumbers` 切换 `#content.linenum`（padding-left:58px）；`toggleLineNumbers` 切换 + 持久化 + toast。挂钩点：renderDocIntoPage 渲染后、loadSegment 分段加载后（幂等装饰）。打印/PDF 隐藏（.mdr-ln{display:none} + padding 归零）。命令 `view.lineNumbers`（视图菜单"显示行号"，默认关）。注意：图片与文字同段落时共用段落行号（Markdown 行为，非缺陷）。
+- **B. 主工具栏插入图片**：btnInsertImage（btnMarkup 后，图片图标）+ 编辑菜单"插入图片…"（edit.insertImage）。`insertImageMain()`：编辑/追踪模式委托 taImage(trackText/editor) 光标插入；阅读模式 `appendImageToDoc(dataUrl)` 嵌入追加文末（与 bindPreviewPaste 共用，v1.11.3 重构出的函数）。
+- **C. 版本一致性守卫**：`web/version.txt`（内容 = 版本号，build.rs 自动内嵌）；main.rs 启动（非 selftest、单实例裁决之后）比对 `embedded_asset("version.txt")` 与 APP_VERSION，不一致或缺失 → rfd Warning 弹窗（不退出）。cargo test `asset_version_consistent` 强制 version.txt 与 Cargo.toml 同步（防升版漏改）。
+- **自检新增**：uiLineNumOn（开：.mdr-ln 数量 = data-src-line 块数、首标签 = 首块行号+1、content 有 linenum 类）、uiLineNumOff（关：清零 + 类移除）、uiInsertImageMain（mock pick_image → 阅读模式点击 btnInsertImage → 内容含 mdr-media:// 引用 + img naturalWidth>0）。
+- **实测（CDP）**：行号开（.mdr-ln 标签 1、3 正确、位于块左侧、cfg 持久化）→ 关（清零、类移除、cfg=false）；主工具栏插入图片（mock pick_image → 内容增长、含 mdr-media://、img naturalWidth>0、媒体去重 1 条）；自检 ×3 全绿、cargo 21/21（含 asset_version_consistent）。
+- 版本 1.12.2 → 1.13.0（次版本位：新功能）。
+
+## 42. stateDiagram-v2 状态图显示为纯代码修复（v1.13.1，用户反馈）
+
+- **现象**：用户文档里的 `stateDiagram-v2` 状态图渲染为纯源码（截图：MERMAID 卡片内显示 `stateDiagram-v2` 原文）。
+- **根因**：内置 `mermaid-mini.js` 只支持 `flowchart` / `graph`（`supported()` 仅匹配这两个关键字），状态图落入 `showMermaidFallback` → `MermaidMini.render` 返回 null → 显示 `.mermaid-src` 源码。vendor 完整版 mermaid 未捆绑（离线环境也无法下载），属既定设计。
+- **修复（mermaid-mini.js 新增状态图引擎）**：
+  - `parseState`：`stateDiagram` / `stateDiagram-v2` 解析——转换 `A --> B : label`（分隔符兼容半角 `:` 与全角 `：`）、`[*]` 起止伪状态（每作用域独立）、复合状态 `state X { ... }`（递归）、`state "desc" as id`、`state id : desc`、`state id <<choice|fork|join>>`、note（单行/多行 `end note`，虚线无箭头连接）、`direction LR|RL|TD|BT`、`%%` 注释；`classDef/class/style/click` 忽略。
+  - `stateDepthMap`：DFS 回边剔除 + 最长路径分层（状态机循环常见，回边画成向上箭头，保证自上而下可读）。
+  - `layout()` 扩展：`n.fixed` 固定尺寸节点（伪状态 16×16、bar 56×8、choice 28×28、note、复合状态框）；`g.depthMap` 预设分层（流程图路径不变）。
+  - 复合状态：先递归布局内部作用域，外框尺寸 = 内部内容（含标签）边界 + 标题栏 26px + 内边距 16px；外框内绘制标题（`.me-sgtitle`）与内部图（偏移渲染）。
+  - 标签避让 `placeEdgeLabels`：沿边取候选点（t=0.5/0.42/0.58/…）+ 垂直偏移（两侧，opposite 边自然分列两侧）+ 额外偏移（0/16/36/60），按与节点/已放标签的重叠面积打分取最优；长标签 `wrapLabel` 按 200px 贪心换行（CJK 按字、拉丁优先空格）。
+  - `graphBounds`：边界包含节点、复合框内部内容与标签矩形，SVG viewBox 随内容扩展（可负坐标）。
+  - CSS 新增：`.me-pseudo` / `.me-pseudo-ring`（起止圆点）、`.me-note` / `.me-note-text`、`.me-comp`（复合状态框）。DOCX 导出经 `inlineSvgStyles` 计算样式内联自动兼容。
+- **自检新增**：uiMermaidState（状态图渲染出 SVG、含 .me-comp/.me-pseudo/.me-pseudo-ring、源码隐藏）、uiMermaidStateNodes（节点 ≥4、边 ≥6）。
+- **实测（CDP + 截图）**：用户截图原图（19 行状态机：11 状态、1 复合状态、18 边、16 标签）渲染为完整状态图，标签无节点重叠（仅复合框内标签按设计位于框内）；扩展语法（direction LR、`state "空闲状态" as Idle`、note、choice、`[*]` 终止、全角冒号）全部渲染；flowchart 回归正常；自检 ×3 全绿、cargo 21/21。
+- 限制：时序图 / 类图 / 甘特图 / 饼图 / ER 图等仍回落源码（完整 mermaid.js 可放 `web/vendor/mermaid/mermaid.min.js` 自动启用，当前环境无网络未捆绑）。
+- 版本 1.13.0 → 1.13.1（修订位：缺陷修复）。
+
+## 43. Mermaid 渲染升级：曲线连线 + 减少交叉 + Mermaid 默认风格（v1.14.0，用户反馈）
+
+- **现象**：用户反馈"现在的 mermaid 显示很多线都是只有直线，互相交叉了，能做成这种类型的 mermaid 显示吗？"并附 Mermaid 默认风格参考图（浅紫圆角节点、曲线边、带底色的标签、回边绕侧）。
+- **根因**：v1.13.1 的连线是节点中心到中心的直线段（`clipPoint` + `L` 命令），层内节点按声明顺序排列，回边与跨层边直接穿过节点/复合框。
+- **改动（mermaid-mini.js）**：
+  - **层内排序**：`layout()` 增加 barycenter 扫描（6 轮上下交替，按相邻层邻居平均位置排序，稳定排序），减少边交叉；节点记录 `n.layer`。
+  - **曲线路由 `routeEdges`**：前向边从源节点主轴向面出、入目标对面（三次贝塞尔 S 曲线，控制点在主轴向中点）；同层边连接侧面；多前向边在节点面上按对端 cross 坐标排序分散锚点（避免出/入边交叉）。
+  - **跨层避障**：前向边跨层且 S 曲线穿过其他节点时，`corridorWaypoints` 在各中间层的空隙（节点间隙 ≥28px 或两侧外扩 36px）选离直线最近的通道，生成「源 → 通道上/下沿 → 目标」的链式 S 曲线（`segs` 多段表示）。
+  - **回边绕侧**：`detourSide` 选择未被同层节点遮挡的侧（右/左，水平方向为下/上），圆角正交路由（出侧 → 沿 `maxRight+arc`/`minLeft-arc` 竖直 → 入侧），按跨度从大到小嵌套（宽弧在外）；同侧锚点沿边分散。
+  - **标签与边界**：`routeSamples`/`routeAt` 按弧长采样，`placeEdgeLabels` 沿曲线取点 + 切线法向偏移；标签改带底色矩形 `.me-elabel-bg`；`graphBounds` 纳入路由采样点、子图框与标签矩形；flowchart 与状态图统一 viewBox 自适应（可负坐标）；`ST_LABEL_MAX` 200 → 320（避免长标签孤字换行）；状态节点圆角 12 → 8。
+  - **CSS（style.css）**：Mermaid 默认主题配色——浅色 `.me-node` `#ececff`/`#9370db`、文字/边 `#333`、标签底色 `#f0f0f0`、复合框 `#f7f7ff`、子图 `#ffffde`/`#aaaa33`、note `#fff5ad`；深色主题对应暗紫变体（`html[data-theme="dark"]`）。DOCX 导出经 `inlineSvgStyles` 自动兼容。
+- **自检新增**：uiMermaidCurves（状态图所有 `.me-edge` 路径含 `C` 曲线命令且 `.me-elabel-bg` ≥5）。
+- **实测（CDP + 截图）**：用户原图状态机（11 状态/1 复合/18 边/16 标签）浅色与深色主题下曲线、回边绕左/右侧、跨层走间隙、标签无遮挡；扩展语法（direction LR、note、choice）与 flowchart 回归正常；自检 ×3 全绿（219 项）、cargo 21/21。
+- 版本 1.13.1 → 1.14.0（功能位：渲染升级）。
+
+## 44. Mermaid 布局重做：跨层通道 + 锚点分散 + 侧面扇出（v1.15.0，用户反馈）
+
+- **现象**：用户反馈"很多线都连到一起了，mermaid 图中每个框上下左右的布局也可以优化一下分布规则，让整张图显得协调好看"，附复杂状态机截图（S1~S8 + 复合状态 S4，大量跨层前向边与回边，两条 note）。
+- **根因**：v1.14.0 的跨层边走中间层空隙的 corridor 通道，多个跨层边挤在同一空隙且回边绕侧，线与线重叠成束；节点面锚点只按对端 cross 排序、不按数量扩展；note 不分左右；标签只避节点不避其他连线。
+- **改动（mermaid-mini.js）**：
+  - **虚拟节点通道 `layout()`**：每条跨层边（La≠Lb）在中间层插入 dummy 节点 `__d<边>_<层>`（w=0,h=0，`dummy:true`），加入 `nodes` 与 `layers`，`g.chains = Map(edge → {items, back})`；chain 邻接 preds/succs 参与 barycenter（12 轮上下交替，保留最优快照）；定位时真实节点居中于 `maxCross/2`，dummy 与 note 按序在两侧以 GAP_CROSS=36 排布；`noteRank`（note left=0 / 普通=1 / note right=2）稳定排序；输出 `g.layerMain = {lo, hi}` 记录各层主坐标范围。
+  - **路由 `routeEdges`**：删除 corridor/detour/hitsNode 等旧逻辑。chain 的 `mids` 为每个 dummy 的 [enter, leave] 两点（`flowPos/flowNeg` 按方向取层主坐标上下沿，`toPt` 映射到 x/y），相邻点间用 `sCurve`（同 cross 退化为直线，跨间隙为对角 S 曲线，水平位移发生在层间隙内）；锚点请求按 (nodeId|side) 收集，flow 面按对端 cross 升序、side 面按对端距离降序（最远最高）排序，`usable = max(0, min(sz-14, 40*(cnt-1)))` 均布。
+  - **侧面扇出**：`pickExit`——chain 前向边首跳方向强烈偏向一侧（|Δcross| > 2|Δmain| 且超出半宽+24）时从侧面出线，避免多条跳跃线堆在同一面；`sCurve(p0,p3,vert)` 按面朝向（top/bottom 为竖直切线）决定控制点方向，同层边也按出口面取切线方向。
+  - **hub 加宽**：度数 >4 的非菱形节点宽度下限 `12*deg+16`，让锚点有空间分散。
+  - **note 侧向**：`parseState` note 正则捕获 `left of|right of|over` → `st.noteSide`，`addNote(scope,target,text,side)`，`buildStateGraph` 复制 `n.noteSide`。
+  - **标签避让**：`placeEdgeLabels` 预计算各边 `routeSamples`（index 2 起每 3 点采样），候选标签矩形内其他边采样点每个 +120 罚分；`nodeRects` 过滤 dummy。
+  - **渲染**：`emitStateGraph`/`toSVG` 节点循环 `if (n.dummy) return;`。
+- **实测（node dump + CDP 截图）**：用户原图状态机 TD/BT/LR/RL 四方向均 0 条边穿真实节点（仅 comp 内部坐标误报）；主列节点全部对齐 cx=386；S3 底部箭头由 9 个挤在一起变为 5 个分散锚点，4 条跳跃线从右侧面扇出；note6/note7 位于 S7/S8 右侧；state.md / extra.md / flow.md（flowchart TD + LR 状态图）回归正常；自检 216 项全绿、cargo 21/21。
+- 版本 1.14.0 → 1.15.0（功能位：布局优化）。
+
+## 45. Mermaid 渲染切换为内嵌真 mermaid v11（v1.16.0，用户反馈）
+
+- **现象**：用户反馈内置 mermaid-mini 的图形"还是不好看"，要求像 opencode 本地 md 查看器一样显示（附 4 张参考截图：opencode 用真 mermaid.js 渲染同一份状态机与空调系统文档）。
+- **方案**：不再自绘几何，改为离线内嵌真 mermaid v11——从本机 opencode Electron 安装包（`D:\Asoftwares\OpenCode\resources\app.asar`）提取其自带的 mermaid ESM 分块，用与 opencode 完全相同的 `initialize({ startOnLoad: false, securityLevel: "strict", theme })` 渲染；mermaid-mini 保留为加载失败时的回退。
+- **改动**：
+  - **`web/vendor/mermaid/`（新增，60 个 chunk，约 6.7MB）**：`mermaid.core-DPJNDuYW.js`（1.2MB，含 API 与 stateRenderer-v3 等）+ `dagre` / `layout` / `stateDiagram` / `flowDiagram` / `sequenceDiagram` / `classDiagram` / `erDiagram` / `ganttDiagram` / `pieDiagram` / `journeyDiagram` / `gitGraphDiagram` / `mindmap` / `timeline` / `quadrant` / `sankey` / `xychart` / `blockDiagram` / `architectureDiagram` / `c4Diagram` / `requirementDiagram` / `kanban` / `venn` / `ishikawa` / `wardley` / `cynefin` / `railroad` / `swimlanes` 等全部图表 chunk 及共享 chunk。
+  - **`shim.js`**：原 chunk 从 opencode 主包 `main-D8SaEltJ.js` 静态导入两个辅助函数，改为从 shim 导入（导出名 `_` = `__vitePreload`（直接调用模块工厂，忽略预加载依赖）、`aI` = `getDefaultExportFromCjs`，保持 chunk 内导入语句与别名不变）；同时清除 39 个 chunk 内对 `main-D8SaEltJ.js` / `styles-B7XgGBpo.js` 的副作用 `import`（否则会拖入整个 opencode 应用包）。
+  - **`mermaid.min.js`（加载器）**：经典脚本，按自身 URL 动态 `import()` core 并把 API 挂到 `window.mermaid`，暴露 `window.__mermaidReady`（Promise）与 `window.__mermaidFailed`；index.html 原有 `<script src="vendor/mermaid/mermaid.min.js">` 占位直接生效。
+  - **`markdown.js` `enhanceMermaid`**：full mermaid 未就绪且 `__mermaidReady` 存在时等待其完成再重试（失败标记 `__mermaidFailed` 后走 mini）；`initialize` 去掉旧 `htmlLabels:false` 覆盖，与 opencode 一致用 mermaid 默认（htmlLabels 开）；渲染失败仍回退 `MermaidMini`。
+  - **`app.js` 自检**：新增 `waitMermaidBlocks()` 等待异步渲染；mermaid 断言改为真 mermaid DOM——流程图 `g.node` ×2 / `path.flowchart-link` ×1；状态图 `g.node` ≥4 / `path.transition` ≥6 / `.edgeLabel` ≥5 且源码隐藏；查找用例（fm.md）渲染后先等待再检索。
+- **验证**：自检 ×3 全绿（219 项）、`cargo test --release` 21/21；ac.md / state / extra / flow / 用户原文档《空调系统运行过程.md》（27 节点 53 边）全部渲染成功、无回退源码；截图 full11.png（ac.md 2400×2042）、full12.png（原文档 2400×8823）用户确认观感 OK。
+- 版本 1.15.0 → 1.16.0（功能位：渲染升级）。

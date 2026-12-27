@@ -20,6 +20,7 @@
     trackSession: null,   // 追踪编辑会话 { tabId, blockEl, start, end, original }
     find: { visible: false, replaceVisible: false, q: "", matches: [], idx: -1 },
     undo: [],             // 撤消栈 [{ path, content, label, at }]，最多 UNDO_MAX 步
+    newWindowMode: false, // --new-window 拖出实例：不恢复/不保存会话（与主窗口共用配置文件）
   };
   const UNDO_MAX = 10;
   let WELCOME_HTML = "";
@@ -40,16 +41,18 @@
     { id: "edit.revise",     label: "修订模式",        def: "Ctrl+Shift+R",   run: () => toggleRevising() },
     { id: "edit.find",       label: "查找",            def: "Ctrl+F",         run: () => openFind(state.find.replaceVisible) },
     { id: "edit.replace",    label: "替换",            def: "Ctrl+H",         run: () => openReplace() },
+    { id: "edit.insertImage", label: "插入图片",       def: "",               run: () => insertImageMain() },
     { id: "edit.embedImages", label: "嵌入图片",       def: "",               run: () => embedImages() },
     { id: "edit.extractImages", label: "提取图片",     def: "",               run: () => extractImages() },
     { id: "edit.repairImages", label: "修复图片路径",   def: "",               run: () => repairImagesManual() },
     { id: "view.sidebar",    label: "切换侧栏",        def: "Ctrl+B",         run: () => toggleSidebar() },
-    { id: "view.toc",        label: "文档大纲",        def: "Ctrl+T",         run: () => { toggleSidebar(true); switchTab("toc"); } },
+    { id: "view.toc",        label: "文档目录",        def: "Ctrl+T",         run: () => { toggleSidebar(true); switchTab("toc"); } },
     { id: "view.theme",      label: "切换主题",        def: "Ctrl+D",         run: () => toggleTheme() },
     { id: "view.markup",     label: "显示标记",        def: "Ctrl+Shift+M",   run: () => toggleMarkup() },
     { id: "view.zoomIn",     label: "放大",            def: "Ctrl+=",         run: () => setZoom(state.zoom + 0.1) },
     { id: "view.zoomOut",    label: "缩小",            def: "Ctrl+-",         run: () => setZoom(state.zoom - 0.1) },
     { id: "view.zoomReset",  label: "重置缩放",        def: "Ctrl+0",         run: () => setZoom(1) },
+    { id: "view.lineNumbers", label: "显示行号",       def: "",               run: () => toggleLineNumbers() },
     { id: "view.nextTab",    label: "下一个标签页",    def: "Ctrl+Tab",       run: () => cycleTab(1) },
     { id: "view.prevTab",    label: "上一个标签页",    def: "Ctrl+Shift+Tab", run: () => cycleTab(-1) },
     { id: "view.reload",     label: "重新加载",        def: "F5",             run: () => reloadDoc() },
@@ -223,8 +226,10 @@
     const content = $("content");
     if (lazyMathIO) { lazyMathIO.disconnect(); lazyMathIO = null; }
     content.className = "markdown-body";
+    if (state.cfg.lineNumbers === true) content.classList.add("linenum");
     content.innerHTML = html;
     setupLazyMath(content);
+    decorateLineNumbers(content);
 
     resolveImages(content, doc.dir);
     // 图片异步加载会改变布局 → 重算批注栏卡片位置（capture 捕获所有 img load）
@@ -284,6 +289,7 @@
       st.wrappers.push(w);
     }
     content.className = "markdown-body doc-large doc-segmented";
+    if (state.cfg.lineNumbers === true) content.classList.add("linenum");
     content.innerHTML = "";
     content.appendChild(frag);
     if (!content.dataset.loadBound) {
@@ -329,6 +335,7 @@
     w.classList.remove("seg-ph");
     w.style.height = "";
     w.innerHTML = html;
+    decorateLineNumbers(w); // 行号随段加载装饰（幂等）
     st.loaded.add(i);
     const hAfter = w.offsetHeight;
     st.heights[i] = hAfter;
@@ -635,17 +642,38 @@
     let dragId = null;
     let dropTargetId = null;
     let dropAfter = false;
+    let dragOutside = false; // 拖拽过程中指针离开过 WebView（dragleave relatedTarget=null）
+    let dropReceived = false; // 页内真正收到过 drop 事件（dragend 判定拖出的依据）
+    let lastDragPos = null;  // 拖拽过程中最后已知的指针位置（dragend 在窗口外可能报 0,0）
     const clearIndicators = () => box.querySelectorAll(".tab").forEach((el) => el.classList.remove("drag-ind-before", "drag-ind-after"));
+    // 文档级 dragover：记录位置；内部标签拖拽期间全局 preventDefault + dropEffect=move。
+    // 否则拖过标签栏以外区域（正文/侧栏/工具栏）时浏览器判定"不可放置"，
+    // 光标显示禁止符号（圆圈斜杠）——v1.12.2 修复。
+    document.addEventListener("dragover", (e) => {
+      if (dragId == null) return;
+      lastDragPos = { x: e.clientX, y: e.clientY };
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    }, { capture: true });
+    // 内部标签拖拽的 drop 一律阻止默认行为（拖出判定统一交给 dragend 处理）
+    document.addEventListener("drop", (e) => {
+      if (dragId == null) return;
+      e.preventDefault();
+    }, { capture: true });
     box.addEventListener("dragstart", (e) => {
       const el = e.target.closest(".tab");
       if (!el) return;
       dragId = +el.dataset.tabId;
+      dragOutside = false;
+      dropReceived = false;
+      lastDragPos = { x: e.clientX, y: e.clientY };
       if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
       el.classList.add("dragging");
     });
     box.addEventListener("dragover", (e) => {
       if (dragId == null) return;
       e.preventDefault();
+      dragOutside = false; // 指针回到页面内
       if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       const el = e.target.closest(".tab");
       clearIndicators();
@@ -655,9 +683,11 @@
       el.classList.add(dropAfter ? "drag-ind-after" : "drag-ind-before");
     });
     box.addEventListener("dragleave", (e) => {
+      if (!e.relatedTarget) dragOutside = true; // 离开 WebView（窗口外 / 原生标题栏）
       if (!box.contains(e.target)) clearIndicators();
     });
     box.addEventListener("drop", (e) => {
+      dropReceived = true; // 页内落下（无论是否命中标签）都不算拖出
       e.preventDefault();
       if (dragId == null || dropTargetId == null || dropTargetId === dragId) return;
       const from = state.tabs.findIndex((t) => t.id === dragId);
@@ -669,12 +699,92 @@
       renderTabs();
       saveSessionDebounced();
     });
-    box.addEventListener("dragend", () => {
+    box.addEventListener("dragend", (e) => {
+      // 拖出判定（Chrome 式）：在标签栏外释放即拖出——不必拖出整个窗口。
+      // 页内标签栏内落下（收到 drop）→ 重排序，不拖出。
+      // 注意不能用 dropTargetId 判断：拖拽途中掠过其他标签会把它置上，
+      // 之后离开页面不再有 dragover 清除，会误判为页内落下。
+      const tornId = dragId;
       dragId = null;
       dropTargetId = null;
       clearIndicators();
       box.querySelectorAll(".tab.dragging").forEach((el) => el.classList.remove("dragging"));
+      if (tornId != null && !dropReceived) {
+        // 窗口外释放：Chromium 可能报真实越界坐标，也可能报 0,0（用最后已知位置兜底）
+        const outsideWindow = dragOutside
+          || (e.clientX === 0 && e.clientY === 0)
+          || e.clientX < 0 || e.clientY < 0
+          || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+        const hasPt = e.clientX !== 0 || e.clientY !== 0;
+        const px = hasPt ? e.clientX : (lastDragPos ? lastDragPos.x : -1);
+        const py = hasPt ? e.clientY : (lastDragPos ? lastDragPos.y : -1);
+        if (outsideWindow || pointOutsideTabbar(px, py, 10)) tearOffTab(tornId);
+      }
+      dragOutside = false;
+      dropReceived = false;
+      lastDragPos = null;
     });
+    // ---- 指针兜底：原生 DnD 未启动时（WebView2 偶发不触发 dragstart），
+    // 用指针捕获跟踪按住拖动，窗口外释放同样判定为拖出。
+    // 原生 DnD 启动时浏览器先发 pointercancel，兜底自动让位，不会重复触发。
+    let ptrDrag = null; // { id, x, y, moved }
+    box.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) { ptrDrag = null; return; }
+      // 新的按下使任何陈旧的原生拖拽会话失效（dragend 偶发丢失时 dragId 残留，
+      // 迟到的 dragend 可能对旧标签误触发拖出）
+      dragId = null;
+      dropTargetId = null;
+      dragOutside = false;
+      dropReceived = false;
+      // 关闭按钮不捕获：setPointerCapture 会把后续 click 重定向到捕获元素（标签），
+      // X 按钮的 click 监听器将收不到事件 → 关不掉（v1.12.2 修复）
+      if (e.target.closest(".tab-close")) { ptrDrag = null; return; }
+      const el = e.target.closest(".tab");
+      if (!el) { ptrDrag = null; return; }
+      ptrDrag = { id: +el.dataset.tabId, x: e.clientX, y: e.clientY, moved: false };
+      try { el.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!ptrDrag || !(e.buttons & 1)) return;
+      if (Math.hypot(e.clientX - ptrDrag.x, e.clientY - ptrDrag.y) > 8) ptrDrag.moved = true;
+    }, true);
+    window.addEventListener("pointerup", (e) => {
+      if (!ptrDrag) return;
+      const pd = ptrDrag;
+      ptrDrag = null;
+      if (!pd.moved) return; // 普通点击（切换/关闭标签）
+      const outsideWindow = e.clientX < 0 || e.clientY < 0
+        || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+      if (outsideWindow || pointOutsideTabbar(e.clientX, e.clientY, 10)) tearOffTab(pd.id);
+    }, true);
+    window.addEventListener("pointercancel", () => { ptrDrag = null; }, true);
+  }
+
+  // 释放点是否在标签栏外（含 margin 容差）：拖出判定用——拖出标签栏即可触发，
+  // 不必拖出整个窗口（Chrome 式）。margin 防止贴着标签栏的误操作。
+  function pointOutsideTabbar(x, y, margin) {
+    const bar = $("tabbar");
+    if (!bar) return false;
+    const r = bar.getBoundingClientRect();
+    return x < r.left - margin || x > r.right + margin
+      || y < r.top - margin || y > r.bottom + margin;
+  }
+
+  // 标签拖出成独立窗口（Chrome 式）：拖到标签栏外放开 → 新进程窗口只装这个标签。
+  // 有未保存修改 / 未保存的新建文档 / 仅剩一个标签时拒绝并提示。
+  async function tearOffTab(id) {
+    const tab = state.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    if (!tab.doc || !tab.doc.path) { toast("请先保存文档，再拖出为独立窗口"); return; }
+    if (isDirty(tab)) { toast("有未保存的修改，请先保存（Ctrl+S）再拖出"); return; }
+    if (state.tabs.length <= 1) { toast("当前只有一个标签页，无需拖出"); return; }
+    const A = api();
+    if (!A || !A.open_new_window) { toast("当前版本不支持拖出窗口"); return; }
+    try {
+      const ok = await A.open_new_window(tab.doc.path);
+      if (ok) closeTab(id);
+      else toast("拖出窗口失败");
+    } catch (e) { toast("拖出窗口失败"); }
   }
 
   function showWelcome() {
@@ -1851,19 +1961,90 @@
             r.onload = () => res(String(r.result || ""));
             r.readAsDataURL(file);
           });
-          const m = dataUrl.match(/^data:([^;]+);base64,([\s\S]*)$/);
-          if (!m) return;
-          const id = mediaHash(m[2]);
-          if (!tab.doc._media) tab.doc._media = {};
-          if (!tab.doc._media[id]) tab.doc._media[id] = { mime: m[1], data: m[2] };
-          const base = String(tab.doc.content || "").replace(/\n*$/, "\n");
-          applyDocContent(tab, base + "\n![图片](mdr-media://" + id + ")\n", "插入图片");
-          const kb = Math.max(1, Math.round((m[2].length * 3) / 4 / 1024));
-          toast("已嵌入图片并追加到文末（约 " + kb + " KB），按 Ctrl+S 保存");
+          await appendImageToDoc(dataUrl);
           return;
         }
       }
     });
+  }
+
+  // 把图片 data URL 嵌入当前文档并追加到文末（预览粘贴 / 主工具栏「插入图片」共用）
+  async function appendImageToDoc(dataUrl) {
+    const tab = currentTab();
+    if (!tab || !tab.doc) return false;
+    const m = String(dataUrl || "").match(/^data:([^;]+);base64,([\s\S]*)$/);
+    if (!m) return false;
+    const id = mediaHash(m[2]);
+    if (!tab.doc._media) tab.doc._media = {};
+    if (!tab.doc._media[id]) tab.doc._media[id] = { mime: m[1], data: m[2] };
+    const base = String(tab.doc.content || "").replace(/\n*$/, "\n");
+    applyDocContent(tab, base + "\n![图片](mdr-media://" + id + ")\n", "嵌入图片");
+    const kb = Math.max(1, Math.round((m[2].length * 3) / 4 / 1024));
+    toast("已嵌入图片并追加到文末（约 " + kb + " KB），按 Ctrl+S 保存");
+    return true;
+  }
+
+  // 主工具栏「插入图片」：编辑/追踪模式在光标处插入（同格式栏），
+  // 阅读（预览）模式嵌入并追加到文末——主界面的图片嵌入入口。
+  async function insertImageMain() {
+    if (state.trackSession) { taImage($("trackText")); return; }
+    if (state.editMode) { taImage($("editor")); return; }
+    const tab = currentTab();
+    if (!tab || !tab.doc) { toast("先打开或新建一个文件"); return; }
+    const A = api();
+    if (!A || !A.pick_image) { toast("当前版本无法选择本地图片"); return; }
+    let picked = "";
+    try { picked = (await A.pick_image()) || ""; } catch (e) { return; }
+    if (!picked) return; // 用户取消
+    let dataUrl = picked;
+    if (!/^data:image\//i.test(dataUrl)) {
+      try { dataUrl = (await A.read_image_abs(picked)) || ""; } catch (e) { dataUrl = ""; }
+    }
+    if (!/^data:image\//i.test(dataUrl)) { toast("无法读取图片文件（图片需小于25MB）"); return; }
+    await appendImageToDoc(dataUrl);
+  }
+
+  /* ---------------- 阅读模式行号（视图 → 显示行号） ---------------- */
+  // 渲染器在顶层块上注入 data-src-line（0 基，分段模式经 lineOffset 映射回全文行号）；
+  // 开启时给每个带锚点的块挂一个绝对定位行号标签（随块高度自动对齐，滚动零重算）。
+  function decorateLineNumbers(root) {
+    if (!root || state.cfg.lineNumbers !== true) return;
+    const hosts = (root.classList && root.classList.contains("doc-segmented"))
+      ? Array.from(root.querySelectorAll(".seg")).flatMap((s) => Array.from(s.children))
+      : Array.from(root.children);
+    hosts.forEach((el) => {
+      if (!el.getAttribute) return;
+      const line = el.getAttribute("data-src-line");
+      if (line == null) return;
+      if (el.querySelector(":scope > .mdr-ln")) return; // 已装饰（分段重载幂等）
+      el.classList.add("mdr-ln-host");
+      const sp = document.createElement("span");
+      sp.className = "mdr-ln";
+      sp.textContent = String(parseInt(line, 10) + 1);
+      el.insertBefore(sp, el.firstChild);
+    });
+  }
+
+  function stripLineNumbers(root) {
+    if (!root) return;
+    root.querySelectorAll(".mdr-ln").forEach((el) => el.remove());
+    root.querySelectorAll(".mdr-ln-host").forEach((el) => el.classList.remove("mdr-ln-host"));
+  }
+
+  function applyLineNumbers() {
+    const content = $("content");
+    if (!content) return;
+    const on = state.cfg.lineNumbers === true;
+    content.classList.toggle("linenum", on);
+    if (on) decorateLineNumbers(content);
+    else stripLineNumbers(content);
+  }
+
+  function toggleLineNumbers() {
+    state.cfg.lineNumbers = state.cfg.lineNumbers !== true;
+    saveConfig({ lineNumbers: state.cfg.lineNumbers });
+    applyLineNumbers();
+    toast(state.cfg.lineNumbers ? "行号已显示" : "行号已隐藏");
   }
 
   async function insertImageData(ta, pathOrDataUrl) {
@@ -2954,6 +3135,7 @@
     sessionTimer = setTimeout(saveSession, 400);
   }
   function saveSession() {
+    if (state.newWindowMode) return; // 拖出窗口与主窗口共用配置文件，不覆盖主窗口会话
     const paths = state.tabs.map((t) => (t.doc && t.doc.path) || "").filter(Boolean);
     saveConfig({ tabs: paths });
   }
@@ -3135,6 +3317,9 @@
   /* ---------------- file tree ---------------- */
   function renderFolder(data) {
     state.folder = data;
+    // 打开文件夹后自动切到「文件」页并展开侧栏（此前停在当前页签，列表看不到）
+    toggleSidebar(true);
+    switchTab("files");
     $("folderHead").hidden = false;
     $("folderName").textContent = data.name || data.folder;
     $("folderName").title = data.folder;
@@ -3283,7 +3468,7 @@
   }
 
   /* ---------------- debug/test export ---------------- */
-  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, doPrint, renderPreviewNow, syncPreviewToCaret, syncEditorToPreview, toggleEditor, toggleTracking, openTrackSession, closeTrackSession, openShortcutDialog, closeShortcutDialog, COMMANDS, keyOf, comboOf, refreshShortcutHints, toggleRevising, acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions, addComment, addCommentReply, setCommentResolved, deleteComment, renderRevMargin, applyRevHosts, positionRevMargin, serializeDoc, normalizeDoc, buildMarkedSrc, performUndo, performTrackUndo, pushUndo, doFind, findStep, applyFmt, buildFmtBar, FMT_ACTIONS, buildDocxModel, rasterizeMermaidSvg, doExportDocx, jumpToLine, loadAllSegments, updateSegmentWindow, embedImages, extractImages, insertImageData, mediaHash, repairMissingImages, repairImagesManual, relImageRefs, rewriteImageRefs, segInfo: () => segState ? { segments: segState.idx.segments.length, loaded: segState.loaded.size, avgLine: Math.round(segState.avgLine * 10) / 10, heights: segState.heights.slice() } : null };
+  window.__MDR__ = { renderDoc, openFile, state, boot, switchTab, openInTab, closeTab, activateTab, renderTabs, tearOffTab, pointOutsideTabbar, insertImageMain, appendImageToDoc, toggleLineNumbers, applyLineNumbers, decorateLineNumbers, stripLineNumbers, doPrint, renderPreviewNow, syncPreviewToCaret, syncEditorToPreview, toggleEditor, toggleTracking, openTrackSession, closeTrackSession, openShortcutDialog, closeShortcutDialog, COMMANDS, keyOf, comboOf, refreshShortcutHints, toggleRevising, acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions, addComment, addCommentReply, setCommentResolved, deleteComment, renderRevMargin, applyRevHosts, positionRevMargin, serializeDoc, normalizeDoc, buildMarkedSrc, performUndo, performTrackUndo, pushUndo, doFind, findStep, applyFmt, buildFmtBar, FMT_ACTIONS, buildDocxModel, rasterizeMermaidSvg, doExportDocx, jumpToLine, loadAllSegments, updateSegmentWindow, embedImages, extractImages, insertImageData, mediaHash, repairMissingImages, repairImagesManual, relImageRefs, rewriteImageRefs, segInfo: () => segState ? { segments: segState.idx.segments.length, loaded: segState.loaded.size, avgLine: Math.round(segState.avgLine * 10) / 10, heights: segState.heights.slice() } : null };
 
   /* ---------------- 应用内菜单栏控制器 ---------------- */
   // 菜单动作统一走 __mdr.menu(action)（与快捷键/原生菜单时代同一管线）。
@@ -3344,6 +3529,8 @@
       case "view.zoomIn": setZoom(state.zoom + 0.1); break;
       case "view.zoomOut": setZoom(state.zoom - 0.1); break;
       case "view.zoomReset": setZoom(1); break;
+      case "view.lineNumbers": toggleLineNumbers(); break;
+      case "edit.insertImage": insertImageMain(); break;
       case "view.reload": reloadDoc(); break;
       case "file.print": doPrint(); break;
       case "file.exportDocx": doExportDocx(); break;
@@ -3389,11 +3576,16 @@
     const overlay = $("dropOverlay");
     if (!overlay) return;
     let depth = 0;
+    // 仅文件拖拽显示遮罩/接管放置；内部标签拖拽不算（否则拖标签经过正文区
+    // 会弹出"拖放文件"遮罩，且 window drop 会吞掉释放事件）
+    const isFileDrag = (e) => !!(e.dataTransfer && e.dataTransfer.types
+      && Array.prototype.indexOf.call(e.dataTransfer.types, "Files") >= 0);
 
-    window.addEventListener("dragenter", (e) => { depth++; overlay.classList.add("show"); });
+    window.addEventListener("dragenter", (e) => { if (!isFileDrag(e)) return; depth++; overlay.classList.add("show"); });
     window.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) overlay.classList.remove("show"); });
-    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("dragover", (e) => { if (isFileDrag(e)) e.preventDefault(); });
     window.addEventListener("drop", async (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       depth = 0;
       overlay.classList.remove("show");
@@ -3567,7 +3759,7 @@
     });
     const titleMap = {
       btnOpen: "file.open", btnFolder: "file.openFolder", btnReload: "view.reload",
-      btnEdit: "edit.toggleEdit", btnTrack: "edit.track", btnRev: "edit.revise", btnMarkup: "view.markup", btnSidebar: "view.sidebar",
+      btnEdit: "edit.toggleEdit", btnTrack: "edit.track", btnRev: "edit.revise", btnMarkup: "view.markup", btnInsertImage: "edit.insertImage", btnSidebar: "view.sidebar",
       btnToc: "view.toc", btnTheme: "view.theme", btnZoomOut: "view.zoomOut",
       btnZoomIn: "view.zoomIn", btnPrint: "file.print",
     };
@@ -3598,6 +3790,7 @@
     applyZoom();
     if (cfg.sidebar === false) $("layout").classList.add("sidebar-hidden");
     $("btnMarkup").classList.toggle("active", cfg.showMarkup !== false);
+    if (cfg.lineNumbers === true) $("content").classList.add("linenum");
     WELCOME_HTML = $("content").innerHTML;
 
     $("btnOpen").addEventListener("click", () => openFile());
@@ -3610,6 +3803,7 @@
     $("btnZoomOut").addEventListener("click", () => setZoom(state.zoom - 0.1));
     $("zoomLabel").addEventListener("click", () => setZoom(1));
     $("btnPrint").addEventListener("click", doPrint);
+    $("btnInsertImage").addEventListener("click", insertImageMain);
     $("btnNewTab").addEventListener("click", () => openFile());
     $("btnRefreshFolder").addEventListener("click", async () => {
       if (!state.folder || !api()) return;
@@ -3668,8 +3862,15 @@
 
     // Open a file passed on the command line ("Open with" / drag onto exe).
     await consumeStartupFile();
-    // 恢复上次会话的标签页（仅路径仍存在的）
-    await restoreSession();
+    // 恢复上次会话的标签页（仅路径仍存在的）；
+    // --new-window 拖出实例跳过恢复：独立窗口只显示拖出的那一个标签。
+    let newWindowMode = false;
+    try {
+      const A = api();
+      newWindowMode = !!(A && A.is_new_window && await A.is_new_window());
+    } catch (e) {}
+    state.newWindowMode = newWindowMode; // 拖出窗口：不恢复也不保存会话（与主窗口共用配置）
+    if (!newWindowMode) await restoreSession();
   }
 
   function bindWelcome() {
@@ -3700,6 +3901,20 @@
   /* ---------------- self test (dev only, #selftest=1) ---------------- */
   /* 两阶段：early(DOMContentLoaded，监听器未绑) 只测渲染；final(pywebviewready
      后 300ms) 跑完整 UI 流程。main.py 只接受 phase==="final" 的结果。 */
+  // 等待当前文档里的 mermaid 块渲染完成（真 mermaid 为异步 ESM，mini 为同步）。
+  async function waitMermaidBlocks() {
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      const blocks = [...$("content").querySelectorAll(".mermaid-block")];
+      const pending = blocks.filter((b) => {
+        if (b.querySelector(".mermaid-svg")) return false;
+        const src = b.querySelector(".mermaid-src");
+        return !(src && !src.hidden);
+      });
+      if (!pending.length || Date.now() > deadline) return;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
   async function runSelfTest(isFinal) {
     const results = { progress: isFinal ? "final-start" : "early-start" };
     try {
@@ -3891,7 +4106,12 @@
       results.uiTabSwitch = $("docTitle").textContent === "a.md" && $("content").textContent.includes("内容A");
       closeTab(state.activeTabId);
       results.uiTabClose = $("tabs").querySelectorAll(".tab").length === 1 && $("docTitle").textContent === "b.md";
-      closeTab(state.activeTabId);
+      // 关闭按钮回归：pointerdown 落在 X 上（指针捕获兜底不得劫持 click）→ click 仍能关闭
+      const xBtn = $("tabs").querySelector(".tab .tab-close");
+      xBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1 }));
+      xBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      results.uiTabCloseAfterPointer = $("tabs").querySelectorAll(".tab").length === 0
+        && $("content").innerHTML.includes("打开 Markdown 文件");
       results.uiTabWelcome = $("tabs").querySelectorAll(".tab").length === 0
         && $("tabbar").hidden === true
         && $("content").innerHTML.includes("打开 Markdown 文件");
@@ -3921,6 +4141,80 @@
       d2el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: rr.right - 2, clientY: rr.top }));
       d1el2.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true }));
       results.uiTabDragAfter = tabNames() === "d3.md,d2.md,d1.md";
+
+      // ---- 拖拽光标：内部拖拽期间文档级 dragover 必须 preventDefault（否则"禁止"光标） ----
+      const curTabEl = $("tabs").querySelector(".tab");
+      curTabEl.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true }));
+      const ovEv = new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: 600, clientY: 600 });
+      $("content").dispatchEvent(ovEv);
+      results.uiDragCursorAllowed = ovEv.defaultPrevented === true;
+      // drop 在标签栏容器上（未命中具体标签）→ dropReceived 置位，dragend 不触发拖出
+      $("tabs").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: 600, clientY: 600 }));
+      curTabEl.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, clientX: 600, clientY: 600 }));
+      results.uiDragCursorNoTear = $("tabs").querySelectorAll(".tab").length === 3;
+
+      // ---- 拖出几何判定：标签栏内不拖出，栏外（正文区/工具栏方向/窗口外）拖出 ----
+      const barR = $("tabbar").getBoundingClientRect();
+      results.uiTearOffBarGeom = M.pointOutsideTabbar(barR.left + 20, barR.top + (barR.height / 2), 10) === false
+        && M.pointOutsideTabbar(barR.left + 20, barR.bottom + 40, 10) === true
+        && M.pointOutsideTabbar(barR.left + 20, barR.top - 40, 10) === true
+        && M.pointOutsideTabbar(-50, -50, 10) === true;
+
+      // ---- 主界面行号（视图 → 显示行号）----
+      M.toggleLineNumbers(); // 开
+      const firstAnchor = $("content").querySelector("[data-src-line]");
+      const firstLn = firstAnchor ? firstAnchor.querySelector(":scope > .mdr-ln") : null;
+      results.uiLineNumOn = $("content").classList.contains("linenum")
+        && $("content").querySelectorAll(".mdr-ln").length > 0
+        && !!firstLn
+        && parseInt(firstLn.textContent, 10) === parseInt(firstAnchor.getAttribute("data-src-line"), 10) + 1;
+      M.toggleLineNumbers(); // 关
+      results.uiLineNumOff = !$("content").classList.contains("linenum")
+        && $("content").querySelectorAll(".mdr-ln").length === 0
+        && $("content").querySelectorAll(".mdr-ln-host").length === 0;
+
+      // ---- 主工具栏「插入图片」（mock 对话框 → 嵌入并追加文末）----
+      const picPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const lenBefore = (state.doc && state.doc.content || "").length;
+      const mediaBefore = Object.keys((state.doc && state.doc._media) || {}).length;
+      const origPick = window.pywebview.api.pick_image;
+      const origReadAbs = window.pywebview.api.read_image_abs;
+      window.pywebview.api.pick_image = async () => "C:\\t\\pic.png";
+      window.pywebview.api.read_image_abs = async () => picPng;
+      try {
+        await M.insertImageMain();
+      } finally {
+        window.pywebview.api.pick_image = origPick;
+        window.pywebview.api.read_image_abs = origReadAbs;
+      }
+      results.uiInsertImageMain = (state.doc.content.length > lenBefore)
+        && state.doc.content.includes("mdr-media://")
+        && Object.keys(state.doc._media || {}).length === mediaBefore + 1;
+
+      // ---- 侧栏页签：目录 / 文件 / 最近 顺序，默认显示目录 ----
+      const stabNames = () => Array.from(document.querySelectorAll(".stab")).map((b) => b.textContent.trim());
+      results.uiSidebarTabOrder = stabNames().join(",") === "目录,文件,最近";
+      switchTab("toc");
+      results.uiSidebarDefaultToc = document.querySelector(".stab.active").dataset.tab === "toc"
+        && document.querySelector(".panel.active").dataset.panel === "toc";
+
+      // ---- 标签拖出（tear-off）拒绝路径：不触发进程拉起 ----
+      M.renderDoc({ path: "", name: "新建.md", dir: "", content: "# 新建\n" });
+      const noPathTab = state.tabs.find((t) => t.doc && !t.doc.path);
+      if (noPathTab) {
+        await M.tearOffTab(noPathTab.id);
+        results.uiTearOffRefuseNoPath = state.tabs.includes(noPathTab); // 拒绝后标签仍在
+        closeTab(noPathTab.id);
+      } else results.uiTearOffRefuseNoPath = false;
+      const dirtyTab = state.tabs.find((t) => t.doc && t.doc.path);
+      if (dirtyTab) {
+        const saved = dirtyTab.doc.content;
+        dirtyTab.doc.content = saved + "\n临时改动";
+        await M.tearOffTab(dirtyTab.id);
+        results.uiTearOffRefuseDirty = state.tabs.includes(dirtyTab); // 脏标签拒绝拖出
+        dirtyTab.doc.content = saved;
+      } else results.uiTearOffRefuseDirty = false;
+
       while (state.tabs.length) closeTab(state.tabs[0].id);
 
       // ---- editor / save flow ----
@@ -3962,14 +4256,30 @@
 
       // ---- mermaid flow ----
       M.renderDoc({ path: "C:\\t\\m.md", name: "m.md", dir: "C:\\t", content: "```mermaid\nflowchart LR\nA[开始] --> B[结束]\n```\n\n```py\nx=1\n```" });
+      await waitMermaidBlocks();
       results.uiMermaidSvg = !!$("content").querySelector(".mermaid-svg svg");
-      results.uiMermaidNodes = $("content").querySelectorAll(".me-node").length === 2;
-      results.uiMermaidEdges = $("content").querySelectorAll(".me-edge").length === 1;
+      results.uiMermaidNodes = $("content").querySelectorAll(".mermaid-svg svg g.node").length === 2;
+      results.uiMermaidEdges = $("content").querySelectorAll(".mermaid-svg svg path.flowchart-link").length === 1;
       results.uiMermaidCodeOk = !!$("content").querySelector(".code-block pre code");
+      closeTab(state.activeTabId);
+
+      // ---- mermaid stateDiagram-v2（v1.13.1：状态图不再回落纯代码）----
+      M.renderDoc({ path: "C:\\t\\ms.md", name: "ms.md", dir: "C:\\t", content: "```mermaid\nstateDiagram-v2\n    [*] --> 地面断电\n    地面断电 --> 上电自检 : 上电\n    state 温度控制运行 {\n        [*] --> 制冷运行\n        制冷运行 --> 制热运行 : 低于下限\n        制热运行 --> 制冷运行 : 高于上限\n    }\n    上电自检 --> 温度控制运行 : 进入\n    温度控制运行 --> [*] : 结束\n```" });
+      await waitMermaidBlocks();
+      const msBlock = $("content").querySelector(".mermaid-block");
+      const msSvg = msBlock && msBlock.querySelector(".mermaid-svg svg");
+      results.uiMermaidState = !!msSvg && msSvg.querySelectorAll("g.node").length >= 4
+        && msSvg.querySelectorAll("path.transition").length >= 6
+        && msBlock.querySelector(".mermaid-src").hidden;
+      results.uiMermaidStateNodes = !!msSvg && msSvg.querySelectorAll("g.node").length >= 4
+        && msSvg.querySelectorAll("path.transition").length >= 6;
+      results.uiMermaidCurves = !!msSvg && [...msSvg.querySelectorAll("path.transition")].every((p) => (p.getAttribute("d") || "").length > 4)
+        && msSvg.querySelectorAll(".edgeLabel").length >= 5;
       closeTab(state.activeTabId);
 
       // ---- mermaid zoom controls ----
       M.renderDoc({ path: "C:\\t\\mz.md", name: "mz.md", dir: "C:\\t", content: "```mermaid\nflowchart LR\nA --> B --> C\n```" });
+      await waitMermaidBlocks();
       const mzBlock = $("content").querySelector(".mermaid-block");
       results.uiMzControls = !!mzBlock && !!mzBlock.querySelector(".mermaid-zoomctrl");
       const mzIn = mzBlock.querySelector('[data-act="in"]');
@@ -4000,6 +4310,7 @@
       const wideSrc = "```mermaid\nflowchart TB\n"
         + Array.from({ length: 12 }, (_, i) => 'N' + i + '["可靠性指标定义节点' + i + '"]').join("\n") + "\n```";
       M.renderDoc({ path: "C:\\t\\mzw.md", name: "mzw.md", dir: "C:\\t", content: wideSrc });
+      await waitMermaidBlocks();
       const zwBlock = $("content").querySelector(".mermaid-block");
       const zwSvg = zwBlock.querySelector(".mermaid-svg svg");
       const zwVp = zwBlock.querySelector(".mermaid-svg");
@@ -4194,6 +4505,7 @@
       // mermaid 源码参与检索（用户要求）：正文 1 处 + 图表源码 1 处 → 2/2；
       // 步进到图内命中时自动展开源码，关闭查找后收回
       M.renderDoc({ path: "C:\\t\\fm.md", name: "fm.md", dir: "C:\\t", content: "alpha here\n\n```mermaid\nflowchart TD\n  A[alpha node] --> B[done]\n```\n" });
+      await waitMermaidBlocks();
       $("findInput").value = "alpha";
       doFind("alpha");
       const fmSrc = $("content").querySelector(".mermaid-src");
@@ -4602,7 +4914,8 @@
       // （懒加载图片不阻塞导出的 decode 竞速修复，由实机 CDP 验证覆盖，见 INVENTORY。）
       M.renderDoc({ path: "C:\\t\\cx.md", name: "cx.md", dir: "C:\\t", content:
         "# 居中测试\n\n<center>表1 测试表标题</center>\n\n<h3 align=\"center\">图1 居中图题</h3>\n\n```mermaid\nflowchart LR\n    A --> B\n```\n\n![测试图](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)\n" });
-      // mermaid 渲染是异步的，自检同步阶段注入假 SVG 模拟渲染完成后的 DOM
+      // mermaid 渲染是异步的（真 mermaid 为 ESM 异步渲染），先等它完成；仍未出 SVG 时注入假 SVG 兜底
+      await waitMermaidBlocks();
       const mb = $("content").querySelector(".mermaid-block");
       if (mb && !mb.querySelector(".mermaid-svg")) {
         const holder = document.createElement("div");

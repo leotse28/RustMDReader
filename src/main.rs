@@ -227,6 +227,9 @@ fn resolve_js(id: u64, ok: bool, value: &str) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let selftest = args.iter().any(|a| a == "--selftest");
+    // --new-window：标签拖出成独立窗口时由本进程再启动一个自身实例；
+    // 该实例不参与单实例裁决（不转发也不监听），也不恢复上次会话。
+    let new_window = args.iter().any(|a| a == "--new-window");
     let startup = if selftest { None } else { parse_startup_arg(&args) };
 
     let mut cfg = load_config();
@@ -252,11 +255,36 @@ fn main() {
     }
 
     // 单实例裁决：已有实例在运行 → 转发启动文件并退出（资源管理器批量打开时
-    // 每个文件一个进程，全部汇入首窗口的多标签）。
-    if !selftest {
+    // 每个文件一个进程，全部汇入首窗口的多标签）。--new-window 实例跳过。
+    if !selftest && !new_window {
         let fwd: Vec<String> = startup.iter().cloned().collect();
         if singleton::forward_or_listen(&tx, &fwd) {
             std::process::exit(0);
+        }
+    }
+
+    // 内嵌资产版本一致性守卫：资产表由 build.rs 生成，若构建缓存过期（web/ 已
+    // 更新但 assets.rs 未重生成），新版本号 exe 会带着旧前端运行——表现为
+    // "新功能丢失"（如图片嵌入）。此处启动时显式警告，把问题变成明确诊断。
+    if !selftest {
+        let embedded_v = embedded_asset("version.txt")
+            .map(|b| String::from_utf8_lossy(b).trim().to_string());
+        let mismatch = match &embedded_v {
+            Some(v) => v != APP_VERSION,
+            None => true, // 资产表里没有 version.txt → 明显是旧资产表
+        };
+        if mismatch {
+            let desc = format!(
+                "内嵌前端资产版本({})与程序版本({APP_VERSION})不一致。\n\
+                 这通常由构建缓存过期引起，新功能（如图片嵌入）可能不可用。\n\
+                 请执行 cargo clean 后重新构建，或使用完整发布包。",
+                embedded_v.unwrap_or_else(|| "缺失".into())
+            );
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("MD Reader 版本不一致")
+                .set_description(&desc)
+                .show();
         }
     }
 
@@ -281,7 +309,7 @@ fn main() {
     // builder 的 with_window_icon 只覆盖前者，任务栏需显式补设。
     window.set_taskbar_icon(window_icon);
 
-    let api = Arc::new(Mutex::new(Api::new(cfg, startup)));
+    let api = Arc::new(Mutex::new(Api::new(cfg, startup, new_window)));
 
     let mut context = wry::WebContext::new(Some(config_dir().join(".webview-cache")));
     let url = if selftest {

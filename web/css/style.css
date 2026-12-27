@@ -846,6 +846,26 @@ body {
 .lightbox.show { display: flex; animation: fadeIn .18s ease-out; }
 .lightbox img { max-width: 100%; max-height: 100%; border-radius: 6px; box-shadow: 0 12px 60px rgba(0,0,0,.5); }
 
+/* ---------- 阅读模式行号（视图 → 显示行号） ---------- */
+/* 行号标签挂在每个带 data-src-line 锚点的顶层块内（绝对定位到块的左缘外），
+   随块高度自动对齐；.linenum 在正文左侧留出号槽空间。 */
+.markdown-body.linenum { padding-left: 58px; }
+.mdr-ln-host { position: relative; }
+.mdr-ln {
+  position: absolute;
+  left: -46px;
+  top: 0;
+  width: 38px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--fg-muted);
+  opacity: .75;
+  user-select: none;
+  pointer-events: none;
+}
+
 /* ================= Print ================= */
 /* 打印只输出正文：应用界面（标签栏/编辑器/查找栏/图表控件）一律隐藏；
    A4 纸张 + 页边距由 @page 声明（WebView2 原生导出路径的打印设置边距为 0，
@@ -854,6 +874,8 @@ body {
   .menubar, .titlebar, .sidebar, .tabbar, .read-progress, .toast, .drop-overlay, .lightbox,
   .editor-wrap, .findbar, .mermaid-zoomctrl, .code-copy, .rev-margin,
   .track-mask, .track-layer, .fmt-bar, .modal-mask, .code-head { display: none !important; }
+  .mdr-ln { display: none !important; } /* 行号是屏幕辅助，不进打印/PDF */
+  .markdown-body.linenum { padding-left: 0; }
   html, body { overflow: visible; height: auto; background: #fff !important; }
   .layout { display: block; background: transparent; }
   .reader { overflow: visible; margin-left: 0 !important; }
@@ -1280,22 +1302,34 @@ html[data-theme="dark"] .modal-btn.danger:hover { background: #d93a30; }
 }
 .mermaid-svg { padding: 16px 18px; overflow-x: auto; }
 .mermaid-svg svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
-.me-node { fill: var(--bg-code); stroke: var(--border-strong); stroke-width: 1.4; }
-.me-ntext { fill: var(--fg); font-size: 13px; font-family: var(--font-sans); }
-.me-edge { fill: none; stroke: var(--fg-muted); stroke-width: 1.5; }
+.me-node { fill: #ececff; stroke: #9370db; stroke-width: 1.4; }
+.me-ntext { fill: #333; font-size: 13px; font-family: var(--font-sans); }
+.me-edge { fill: none; stroke: #333; stroke-width: 1.5; }
 .me-dot { stroke-dasharray: 5 4; }
 .me-thick { stroke-width: 2.6; }
-.me-arrow { fill: var(--fg-muted); }
-.me-elabel {
-  fill: var(--fg-muted);
-  font-size: 11px;
-  font-family: var(--font-sans);
-  paint-order: stroke;
-  stroke: var(--bg-content);
-  stroke-width: 3px;
-}
-.me-sgbox { fill: var(--bg-code); fill-opacity: .5; stroke: var(--border); stroke-dasharray: 6 4; }
-.me-sgtitle { fill: var(--fg-muted); font-size: 12px; font-weight: 600; font-family: var(--font-sans); }
+.me-arrow { fill: #333; }
+.me-elabel { fill: #333; font-size: 12px; font-family: var(--font-sans); }
+.me-elabel-bg { fill: #f0f0f0; stroke: none; }
+.me-sgbox { fill: #ffffde; fill-opacity: .6; stroke: #aaaa33; stroke-dasharray: 6 4; }
+.me-sgtitle { fill: #333; font-size: 12px; font-weight: 600; font-family: var(--font-sans); }
+.me-pseudo { fill: #333; stroke: #333; stroke-width: 1.4; }
+.me-pseudo-ring { fill: none; stroke: #333; stroke-width: 1.4; }
+.me-note { fill: #fff5ad; stroke: #aaaa33; stroke-width: 1; }
+.me-note-text { fill: #333; font-size: 12px; font-family: var(--font-sans); }
+.me-comp { fill: #f7f7ff; stroke: #9370db; stroke-width: 1.4; }
+html[data-theme="dark"] .me-node { fill: #2e2b4d; stroke: #9d8df1; }
+html[data-theme="dark"] .me-ntext { fill: #e8e6f5; }
+html[data-theme="dark"] .me-edge { stroke: #c9c9d6; }
+html[data-theme="dark"] .me-arrow { fill: #c9c9d6; }
+html[data-theme="dark"] .me-elabel { fill: #e8e6f5; }
+html[data-theme="dark"] .me-elabel-bg { fill: #2a2a3e; }
+html[data-theme="dark"] .me-sgbox { fill: #33331a; stroke: #b8b04a; }
+html[data-theme="dark"] .me-sgtitle { fill: #e8e6f5; }
+html[data-theme="dark"] .me-pseudo { fill: #c9c9d6; stroke: #c9c9d6; }
+html[data-theme="dark"] .me-pseudo-ring { stroke: #c9c9d6; }
+html[data-theme="dark"] .me-note { fill: #3a3620; stroke: #b8b04a; }
+html[data-theme="dark"] .me-note-text { fill: #e8e6f5; }
+html[data-theme="dark"] .me-comp { fill: #262440; stroke: #9d8df1; }
 
 /* ================= Find / Replace bar ================= */
 .findbar {

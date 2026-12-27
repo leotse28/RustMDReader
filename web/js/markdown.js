@@ -1043,17 +1043,26 @@
 
   function enhanceMermaid(root) {
     const blocks = root.querySelectorAll(".mermaid-block:not([data-done])");
+    if (!blocks.length) return;
+    const hasFull = typeof global.mermaid !== "undefined" && global.mermaid && typeof global.mermaid.run === "function";
+    if (!hasFull && global.__mermaidReady && !global.__mermaidFailed) {
+      // full mermaid is loaded as ESM chunks asynchronously: wait for it, then
+      // retry; on load failure mark failed so the mini engine takes over.
+      global.__mermaidReady.then(
+        () => enhanceMermaid(root),
+        () => { global.__mermaidFailed = true; enhanceMermaid(root); }
+      );
+      return;
+    }
     blocks.forEach((el) => {
       el.setAttribute("data-done", "1");
       const srcEl = el.querySelector(".mermaid-src");
       const src = srcEl ? srcEl.textContent : "";
-      if (typeof global.mermaid !== "undefined" && global.mermaid && typeof global.mermaid.run === "function") {
+      if (hasFull) {
         try {
           const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
-          // htmlLabels:false → 节点文字用 SVG <text> 而非 foreignObject，
-          // 导出 DOCX 时 resvg 才能栅格化成 PNG（foreignObject 会被丢弃）
-          global.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: theme,
-            flowchart: { htmlLabels: false }, class: { htmlLabels: false }, state: { htmlLabels: false } });
+          // same options as opencode's markdown viewer (mermaid defaults, htmlLabels on)
+          global.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: theme });
           global.mermaid.render("mmd-" + (++mermaidSeq), src).then(
             (res) => {
               const svg = res && (res.svg || res);
